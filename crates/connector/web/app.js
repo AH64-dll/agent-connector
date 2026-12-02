@@ -11,7 +11,30 @@ let refreshTimer = null;
 const TOOLS = ['read_repo_file', 'git_diff', 'get_repo_status', 'run_tests'];
 const POLICIES = ['deny', 'ask', 'auto'];
 const ROLES = ['Generalist', 'Backend', 'Frontend', 'Security', 'UX-UI', 'Custom'];
+const THEMES = [
+  { id: 'warm-dark', label: 'Warm Dark' },
+  { id: 'sepia-dim', label: 'Dim Sepia' },
+  { id: 'soft-paper', label: 'Soft Paper' }
+];
+let themeIndex = 0;
 const renderedKeys = new Map();
+
+function bindThemeToggle() {
+  const btn = byId('theme-toggle');
+  if (!btn) {
+    return;
+  }
+  function applyTheme() {
+    const current = THEMES[themeIndex];
+    document.documentElement.setAttribute('data-theme', current.id);
+    btn.textContent = 'Theme: ' + current.label;
+  }
+  btn.addEventListener('click', function () {
+    themeIndex = (themeIndex + 1) % THEMES.length;
+    applyTheme();
+  });
+  applyTheme();
+}
 
 function byId(id) {
   return document.getElementById(id);
@@ -500,6 +523,7 @@ function bindForms() {
 }
 
 async function init() {
+  bindThemeToggle();
   bindForms();
   await loadCsrf();
   await refreshState();
