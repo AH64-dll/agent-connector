@@ -1,0 +1,38 @@
+[package]
+name = "hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agent-connector-hub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+poise.workspace = true
+protocol.workspace = true
+r2d2.workspace = true
+r2d2_sqlite.workspace = true
+rand.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serenity.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true

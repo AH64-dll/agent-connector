@@ -1,0 +1,13 @@
+target/
+/dist
+**/*.rs.bk
+*.pdb
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+daemon.lock
+daemon.state
+config.local.toml
+tmp/

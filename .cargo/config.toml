@@ -1,0 +1,10 @@
+# Anti-bloat Cargo configuration for fast, disk-friendly local development.
+# Dev dependency debug info is disabled in root Cargo.toml ([profile.dev.package."*"]).
+
+[net]
+git-fetch-with-cli = true
+
+[alias]
+xcheck = "check --workspace --all-targets"
+xclippy = "clippy --workspace --all-targets -- -D warnings"
+xtest = "test --workspace"

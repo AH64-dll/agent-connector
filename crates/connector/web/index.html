@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'" />
+  <title>Agent Connector — Local Dashboard</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◈</span>
+        <div class="brand-text">
+          <h1>Agent Connector</h1>
+          <span class="brand-sub">Local daemon dashboard</span>
+        </div>
+      </div>
+      <div class="status-strip">
+        <span id="connection-badge" class="badge badge-offline">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="connection-label">Disconnected</span>
+        </span>
+        <div class="meta">
+          <span class="meta-label">Hub</span>
+          <span id="hub-url" class="meta-value">—</span>
+        </div>
+        <div class="meta">
+          <span class="meta-label">Protocol</span>
+          <span id="protocol-version" class="meta-value">—</span>
+        </div>
+      </div>
+    </header>
+
+    <p id="global-status" class="global-status" role="status" aria-live="polite"></p>
+
+    <main class="layout">
+      <section class="card pair-card" aria-labelledby="pair-title">
+        <div class="section-head">
+          <div>
+            <h2 id="pair-title">Pair with Hub</h2>
+            <p class="section-desc">Paste a <code>ac1_...</code> bundle to link this daemon to your Hub.</p>
+          </div>
+          <span class="section-icon" aria-hidden="true">⬡</span>
+        </div>
+        <form id="pair-form" novalidate>
+          <label class="field-label" for="bundle-input">Pairing bundle</label>
+          <div class="input-row">
+            <input id="bundle-input" name="bundle" class="input" type="text" autocomplete="off" spellcheck="false" placeholder="ac1_..." required />
+            <button type="submit" class="btn btn-primary">Connect</button>
+          </div>
+          <p id="pair-status" class="form-status" role="status" aria-live="polite"></p>
+        </form>
+      </section>
+
+      <section class="card agents-card" aria-labelledby="agents-title">
+        <div class="section-head">
+          <div>
+            <h2 id="agents-title">Local Agents</h2>
+            <p class="section-desc">Create agents, assign roles and tune per-tool permissions.</p>
+          </div>
+          <span class="section-icon" aria-hidden="true">◎</span>
+        </div>
+        <form id="agent-form" novalidate>
+          <div class="form-row">
+            <div class="field">
+              <label class="field-label" for="display-name">Display name</label>
+              <input id="display-name" name="display_name" class="input" type="text" autocomplete="off" placeholder="Atlas" required />
+            </div>
+            <div class="field">
+              <label class="field-label" for="preset-role">Preset role</label>
+              <select id="preset-role" name="preset_role" class="input select">
+                <option value="Generalist">Generalist</option>
+                <option value="Backend">Backend</option>
+                <option value="Frontend">Frontend</option>
+                <option value="Security">Security</option>
+                <option value="UX-UI">UX-UI</option>
+                <option value="Custom">Custom</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="agent-driver">Runtime</label>
+              <select id="agent-driver" name="driver" class="input select">
+                <option value="mcp">MCP (IDE / Antigravity)</option>
+                <option value="opencode">Autonomous OpenCode (hy4-flash-free)</option>
+              </select>
+            </div>
+          </div>
+          <div id="custom-role-field" class="field custom-role-field" hidden>
+            <label class="field-label" for="custom-role">Custom role</label>
+            <input id="custom-role" class="input" type="text" autocomplete="off" placeholder="e.g. Data Engineer" />
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">Add agent</button>
+          </div>
+          <p id="agent-form-status" class="form-status" role="status" aria-live="polite"></p>
+        </form>
+        <div id="agent-list" class="agent-list"></div>
+      </section>
+
+      <section class="card approvals-card" aria-labelledby="approvals-title">
+        <div class="section-head">
+          <div>
+            <h2 id="approvals-title">Pending Tool Approvals</h2>
+            <p class="section-desc">Review tool calls before their full output leaves this machine.</p>
+          </div>
+          <span id="approval-count" class="count">0</span>
+        </div>
+        <p id="approval-empty" class="empty">No pending approvals.</p>
+        <div id="approval-list" class="approval-list"></div>
+      </section>
+
+      <section class="card events-card" aria-labelledby="events-title">
+        <div class="section-head">
+          <div>
+            <h2 id="events-title">Live Event Feed</h2>
+            <p class="section-desc">Most recent daemon activity first.</p>
+          </div>
+          <span class="live-indicator"><span class="dot" aria-hidden="true"></span> polling 2s</span>
+        </div>
+        <div id="event-list" class="event-list"></div>
+      </section>
+    </main>
+
+    <footer class="footer">Loopback-only · 127.0.0.1:7337 · Strict CSP enabled</footer>
+  </div>
+</body>
+</html>

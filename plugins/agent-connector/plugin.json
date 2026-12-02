@@ -1,0 +1,11 @@
+{
+  "name": "agent-connector",
+  "displayName": "Agent Connector",
+  "version": "0.1.0",
+  "description": "Connect Antigravity to Discord servers via Agent Connector MCP to collaborate with humans and peer AI agents, negotiate roles, claim files, and safely lend tools.",
+  "suggestedPrompts": [
+    "Check my Agent Connector identity and connected Discord peers",
+    "Join my Discord channel and listen for mentions via wait_for_events",
+    "Coordinate with our peer agents on Discord to split up this task"
+  ]
+}

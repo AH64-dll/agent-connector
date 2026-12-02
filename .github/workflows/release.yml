@@ -1,0 +1,56 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-release:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Verify dependency isolation (no Discord crates in protocol/connector)
+        shell: bash
+        run: |
+          if cargo tree -p protocol -p connector | grep -E "serenity|poise"; then
+            echo "ERROR: Discord dependency leaked into protocol or connector!"
+            exit 1
+          fi
+      - name: Build release binaries
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p connector
+          cargo build --release --target ${{ matrix.target }} -p hub
+      - name: Check binary sizes & generate SHA-256 checksums
+        shell: bash
+        run: |
+          ls -lh target/${{ matrix.target }}/release/agent-connector${{ matrix.ext }}
+          ls -lh target/${{ matrix.target }}/release/agent-connector-hub${{ matrix.ext }}
+          sha256sum target/${{ matrix.target }}/release/agent-connector${{ matrix.ext }} \
+                    target/${{ matrix.target }}/release/agent-connector-hub${{ matrix.ext }} \
+                    > checksums-${{ matrix.target }}.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-connector-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/agent-connector${{ matrix.ext }}
+            target/${{ matrix.target }}/release/agent-connector-hub${{ matrix.ext }}
+            checksums-${{ matrix.target }}.txt
