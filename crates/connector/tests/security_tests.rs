@@ -6,7 +6,6 @@
 //! and no extra dev-dependencies.
 
 use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use connector::daemon::{DaemonState, build_local_router};

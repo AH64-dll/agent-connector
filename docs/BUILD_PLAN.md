@@ -6,7 +6,7 @@
 
 ## 1. Verified `opencode` Execution Contract (Windows)
 
-Tested and verified directly on this device (`C:\Users\lain\.bun\bin\opencode.exe`, `v2.4.2`):
+Tested and verified on Windows (`opencode` `v2.4.2`):
 
 - **Verified Unlimited Model ID:** `opencode/hy4-flash-free`
 - **Critical Windows Quirk (Solved!):** In PowerShell, `opencode run` waits on an open `stdin` pipe until EOF and will hang indefinitely unless `stdin` is closed or piped from a prompt file.
@@ -15,7 +15,7 @@ Tested and verified directly on this device (`C:\Users\lain\.bun\bin\opencode.ex
   # Run a non-interactive worker with a prompt file (never hangs, stays out of session history):
   cmd /c 'opencode run --archived --auto -m opencode/hy4-flash-free < "path\to\task_prompt.txt"'
   ```
-- **Path Quoting Rule:** Because this workspace path contains a space (`d:\agent connector`), **always double-quote all paths** in commands and scripts.
+- **Path Quoting Rule:** If your workspace path contains spaces (e.g. `D:\work\agent connector`), **always double-quote all paths** in commands and scripts.
 
 ### Why Parallel `cargo test` Inside Workers Fails (and Our Fix)
 On Windows, running 4 parallel `opencode` workers that all call `cargo test --workspace`:
@@ -149,7 +149,7 @@ cmd /c 'opencode run --archived --auto -m opencode/hy4-flash-free < "task_<name>
 
 ```text
 TASK: <One-sentence concrete goal>
-WORKSPACE: "d:\agent connector"
+WORKSPACE: "<path-to-workspace>"
 
 READ FIRST:
 - docs/CONTRACTS.md (authoritative traits, types, and API contracts)

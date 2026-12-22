@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify dependency isolation (no Discord crates in protocol/connector)
+        shell: bash
+        run: |
+          if cargo tree -p protocol -p connector | grep -E "serenity|poise"; then
+            echo "ERROR: Discord dependency leaked into protocol or connector!"
+            exit 1
+          fi
+      - name: Verify Web UI security and JS syntax
+        shell: bash
+        run: |
+          if grep -rnE "innerHTML|outerHTML|insertAdjacentHTML|document\.write|localStorage|sessionStorage" crates/connector/web/; then
+            echo "ERROR: Disallowed DOM or storage API found in crates/connector/web/!"
+            exit 1
+          fi
+          node --check crates/connector/web/app.js
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --workspace

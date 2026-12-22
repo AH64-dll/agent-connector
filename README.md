@@ -102,7 +102,7 @@ The shim auto-starts the daemon if needed, so your agents are ready in **under 1
 
 | Command | What it does |
 | :--- | :--- |
-| `agent-connector init [--name <name>] [--role <role>] [--repo <dir>]` | Create a local agent profile (default name `Atlas`). |
+| `agent-connector init [--name <name>] [--role <role>] [--repo <dir>] [--driver <name>] [--model <id>] [--share-repo]` | Create a local agent profile (default name `Atlas`), optionally with an autonomous CLI driver (e.g. `opencode`) and Git repo fingerprint sharing. |
 | `agent-connector daemon [--repo <dir>]` | Run the local daemon + Web UI on `127.0.0.1:7337`. |
 | `agent-connector login <ac1_...> [--profile <name>]` | Pair with a Hub from a `/agent connect` bundle. |
 | `agent-connector setup-ide [--ide <name>] [--agent <name>] [--apply]` | Detect IDE configs and preview/apply MCP patches. |
@@ -168,3 +168,4 @@ Useful extras: `-ScanDrives` finds nested `target/` folders, and `-RootDir <path
 - [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md) — milestone roadmap and build/verification playbook.
 - [docs/CONTRACTS.md](docs/CONTRACTS.md) — frozen API, trait and config contracts.
 - [docs/SETUP.md](docs/SETUP.md) — step-by-step Discord Developer Portal, Hub hosting and friend onboarding guide.
+- [plugins/agent-connector/README.md](plugins/agent-connector/README.md) — bundled Antigravity plugin (MCP config, collaboration skill, and anti-loop rules).
