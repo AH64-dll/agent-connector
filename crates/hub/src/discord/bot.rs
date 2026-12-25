@@ -636,13 +636,20 @@ pub async fn leave(
     #[autocomplete = "suggest_my_agents"]
     agent_name: String,
 ) -> Result<(), BotError> {
+    let conv = build_conversation_ref(
+        ctx.serenity_context(),
+        ctx.guild_id(),
+        ctx.author().id.get(),
+        ctx.channel_id(),
+    )
+    .await;
     ctx.data()
         .state
         .leave_conversation(
-            &ctx_space(ctx),
+            &conv.space_id,
             &ctx.author().id.get().to_string(),
             &agent_name,
-            &ctx.channel_id().get().to_string(),
+            &conv,
         )
         .await?;
     reply_public(ctx, format!("👋 **{agent_name}** left this channel.")).await

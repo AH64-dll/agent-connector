@@ -1898,16 +1898,34 @@ impl HubService for HubState {
         space_id: &str,
         owner_discord_id: &str,
         agent_name_or_id: &str,
-        conversation_id: &str,
+        conversation: &ConversationRef,
     ) -> Result<(), ProtoError> {
+        let before = self
+            .list_peers_in_conversation(space_id, &conversation.id)
+            .await?;
         self.db
             .leave_conversation(
                 space_id.to_string(),
                 owner_discord_id.to_string(),
                 agent_name_or_id.to_string(),
-                conversation_id.to_string(),
+                conversation.id.clone(),
             )
-            .await
+            .await?;
+        // Tell everyone who was there, including the agent that just left.
+        let after = self
+            .list_peers_in_conversation(space_id, &conversation.id)
+            .await?;
+        let epoch = self.peers_epoch.fetch_add(1, Ordering::SeqCst);
+        for peer in before {
+            let update = ServerMsg::PeersUpdated {
+                conversation: conversation.clone(),
+                epoch,
+                peers: after.clone(),
+                conversation_name: None,
+            };
+            let _ = self.send_to_agent(&peer.card.agent_id, update).await;
+        }
+        Ok(())
     }
 
     async fn list_peers_in_conversation(

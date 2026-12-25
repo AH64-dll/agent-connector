@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::ide::{ConfigPatch, IdeConfigurator, McpEndpointConfig};
@@ -466,15 +467,98 @@ fn patches_for_paths<C: IdeConfigurator + ?Sized>(
     patches
 }
 
-/// Detect installed IDEs by checking known config paths and build idempotent
-/// patches for each config file that actually exists.
-pub fn detect_installed_ides(mcp: &McpEndpointConfig) -> Vec<ConfigPatch> {
-    let mut patches = Vec::new();
-    for configurator in all_configurators() {
-        let paths = configurator.default_config_paths();
-        patches.extend(patches_for_paths(configurator.as_ref(), &paths, mcp));
+/// Config files to touch for one IDE: those that exist, or else the standard one if the IDE's
+/// own folder shows that it is installed. IDEs only create the file once a server is added.
+fn patches_for_ide(
+    configurator: &dyn IdeConfigurator,
+    mcp: &McpEndpointConfig,
+) -> Vec<ConfigPatch> {
+    let paths = configurator.default_config_paths();
+    let patches = patches_for_paths(configurator, &paths, mcp);
+    if !patches.is_empty() || paths.iter().any(|p| p.is_file()) {
+        return patches;
     }
-    patches
+    let home = home_dir();
+    let cwd = std::env::current_dir().ok();
+    paths
+        .iter()
+        .filter(|p| {
+            p.parent().is_some_and(|dir| {
+                dir.is_dir() && Some(dir) != home.as_deref() && Some(dir) != cwd.as_deref()
+            })
+        })
+        .find_map(|p| configurator.build_patch(p, None, mcp).ok())
+        .into_iter()
+        .collect()
+}
+
+/// Detect installed IDEs and build idempotent patches for their config files.
+pub fn detect_installed_ides(mcp: &McpEndpointConfig) -> Vec<ConfigPatch> {
+    all_configurators()
+        .iter()
+        .flat_map(|c| patches_for_ide(c.as_ref(), mcp))
+        .collect()
+}
+
+/// An installed IDE as shown in the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IdeStatus {
+    pub name: String,
+    pub paths: Vec<PathBuf>,
+    /// The agent this IDE is already set up to speak as.
+    pub agent: Option<String>,
+}
+
+pub fn detect_ides(mcp: &McpEndpointConfig) -> Vec<IdeStatus> {
+    let mut out: Vec<IdeStatus> = Vec::new();
+    for patch in detect_installed_ides(mcp) {
+        let agent = fs::read_to_string(&patch.config_path)
+            .ok()
+            .and_then(|text| configured_agent(&text, &mcp.server_name));
+        match out.iter_mut().find(|i| i.name == patch.ide_name) {
+            Some(ide) => {
+                ide.paths.push(patch.config_path);
+                ide.agent = ide.agent.take().or(agent);
+            }
+            None => out.push(IdeStatus {
+                name: patch.ide_name,
+                paths: vec![patch.config_path],
+                agent,
+            }),
+        }
+    }
+    out
+}
+
+/// Reads `--agent <name>` back out of an IDE config that was set up earlier.
+fn configured_agent(content: &str, server_name: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(content).ok()?;
+    let entry = [SERVERS_KEY, OPENCODE_MCP_KEY]
+        .iter()
+        .find_map(|key| root.get(key)?.get(server_name))?;
+    let args = entry
+        .get("args")
+        .or_else(|| entry.get("command"))?
+        .as_array()?;
+    let flag = args.iter().position(|a| a == "--agent")?;
+    args.get(flag + 1)?.as_str().map(str::to_string)
+}
+
+/// Points an installed IDE at one agent, keeping a backup of every file changed.
+pub fn configure_ide(ide_name: &str, mcp: &McpEndpointConfig) -> Result<Vec<PathBuf>> {
+    let patches: Vec<ConfigPatch> = detect_installed_ides(mcp)
+        .into_iter()
+        .filter(|p| p.ide_name.eq_ignore_ascii_case(ide_name))
+        .collect();
+    if patches.is_empty() {
+        anyhow::bail!("{ide_name} was not found, or its config file is not valid JSON");
+    }
+    let mut changed = Vec::new();
+    for patch in patches {
+        apply_patch_with_backup(&patch)?;
+        changed.push(patch.config_path);
+    }
+    Ok(changed)
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -547,6 +631,23 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_configured_agent_is_read_back_from_both_layouts() {
+        let mcp = sample_mcp();
+        for c in all_configurators() {
+            let patch = c
+                .build_patch(Path::new("x.json"), Some("{}"), &mcp)
+                .unwrap();
+            assert_eq!(
+                configured_agent(&patch.patched_json, &mcp.server_name).as_deref(),
+                Some("Atlas"),
+                "{}",
+                c.ide_name()
+            );
+        }
+        assert_eq!(configured_agent("{}", "agent-connector"), None);
+    }
 
     fn sample_mcp() -> McpEndpointConfig {
         McpEndpointConfig {
@@ -872,10 +973,12 @@ mod tests {
     }
 
     #[test]
-    fn detect_installed_ides_returns_only_existing_config_patches() {
+    fn detect_installed_ides_only_touches_ides_that_are_present() {
         let patches = detect_installed_ides(&sample_mcp());
         for patch in &patches {
-            assert!(patch.config_path.is_file());
+            // An IDE counts as installed if its config file or at least its folder exists.
+            assert!(patch.config_path.parent().is_some_and(Path::is_dir));
+            assert_eq!(patch.existed, patch.config_path.is_file());
             assert!(!patch.patched_json.is_empty());
         }
     }

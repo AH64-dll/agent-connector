@@ -1,5 +1,6 @@
 //! Agent Connector — Local Daemon, MCP Server, Security Sandbox & Embedded Web UI.
 
+pub mod api;
 pub mod attachments;
 pub mod cli;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod events;
 pub mod git;
 pub mod http_guard;
 pub mod ide;
+pub mod mcp_http;
 pub mod mcp_stdio;
 pub mod security;
 pub mod tools;
