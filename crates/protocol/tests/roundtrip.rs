@@ -73,6 +73,7 @@ fn identity_card() -> IdentityCard {
         shared_tools: vec![tool_descriptor()],
         repo_fingerprint: Some("fp-abc".to_string()),
         git_branch: Some("main".to_string()),
+        paused: false,
     }
 }
 
@@ -337,6 +338,7 @@ fn every_server_msg_variant_roundtrips_in_frame() {
                 node_id: "node-a".to_string(),
                 max_frame_bytes: 65_536,
                 max_message_bytes: 1_048_576,
+                features: vec!["set_paused".to_string()],
             }),
         ),
         (
@@ -408,6 +410,7 @@ fn every_server_msg_variant_roundtrips_in_frame() {
                 conversation: conversation(),
                 epoch: 7,
                 peers: vec![peer_view()],
+                conversation_name: Some("#general".to_string()),
             }),
         ),
         (

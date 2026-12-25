@@ -203,11 +203,17 @@ impl SafetyEngine {
             let cutoff = now.checked_sub(Duration::from_secs(300)).unwrap_or(now);
             self.seen_messages.retain(|_, ts| *ts >= cutoff);
         }
-        if self.seen_messages.contains_key(msg_id) {
-            return false;
-        }
-        self.seen_messages.insert(msg_id.to_string(), now);
-        true
+        // One atomic insert, so two copies of an event racing in cannot both win.
+        self.seen_messages.insert(msg_id.to_string(), now).is_none()
+    }
+
+    /// Drops rate-limit buckets nobody has touched recently.
+    pub fn prune(&self) {
+        let cutoff = Instant::now()
+            .checked_sub(self.window)
+            .unwrap_or_else(Instant::now);
+        self.requester_hits
+            .retain(|_, hits| hits.iter().any(|ts| *ts >= cutoff));
     }
 
     /// Removes a deleted message from the dedup cache.

@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -49,7 +50,6 @@ pub struct ApprovalRecord {
     pub target_agent_id: AgentId,
     pub tool_name: String,
     pub args_hash: String,
-    pub owner_generation: i64,
 }
 
 /// Minimal operational SQLite store (WAL mode, always offloaded via `spawn_blocking`).
@@ -161,15 +161,24 @@ impl HubDb {
                 decision TEXT,
                 expires_at INTEGER NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS conversation_allowances (
+            -- Superseded by tool_allowances (entries only ever lived for one hour).
+            DROP TABLE IF EXISTS conversation_allowances;
+            CREATE TABLE IF NOT EXISTS tool_allowances (
                 space_id TEXT NOT NULL,
                 conversation_id TEXT NOT NULL,
                 owner_id TEXT NOT NULL,
                 requester_agent_id TEXT NOT NULL,
+                target_agent_id TEXT NOT NULL,
                 tool_name TEXT NOT NULL,
                 owner_generation INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL,
-                PRIMARY KEY (space_id, conversation_id, owner_id, requester_agent_id, tool_name)
+                PRIMARY KEY (space_id, conversation_id, owner_id, requester_agent_id,
+                             target_agent_id, tool_name)
+            );
+            CREATE TABLE IF NOT EXISTS posted_messages (
+                message_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                expires_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS file_claims (
                 claim_id TEXT PRIMARY KEY,
@@ -188,7 +197,19 @@ impl HubDb {
             "UPDATE approvals SET used = 1, decision = 'invalidated' WHERE used = 0 AND expires_at <= ?1",
             params![now],
         )?;
+        prune_expired_rows(&conn, now)?;
+
+        let schema: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if schema < 1 {
+            merge_duplicate_agents(&conn)?;
+        }
         Ok(())
+    }
+
+    /// Deletes expired single-use tokens, approvals, allowances, claims and cached replies.
+    pub async fn prune_expired(&self) -> Result<(), ProtoError> {
+        self.run_blocking(|conn| prune_expired_rows(conn, now_unix_secs()).map_err(db_err))
+            .await
     }
 
     async fn run_blocking<F, T>(&self, f: F) -> Result<T, ProtoError>
@@ -317,9 +338,15 @@ impl HubDb {
         &self,
         session: SessionRecord,
         specs: Vec<LocalAgentSpec>,
+        online_ids: HashSet<String>,
     ) -> Result<Vec<IdentityCard>, ProtoError> {
         self.run_blocking(move |conn| {
             let mut out = Vec::with_capacity(specs.len());
+            // Ids another spec in this batch refers to must never be matched by name.
+            let mut taken: HashSet<String> = specs
+                .iter()
+                .filter_map(|s| s.existing_agent_id.as_ref().map(|a| a.0.clone()))
+                .collect();
             for spec in specs {
                 let display_name = validate_display_name(&spec.display_name)
                     .map_err(|msg| ProtoError::new(ErrorCode::InvalidDisplayName, msg, false))?;
@@ -327,13 +354,13 @@ impl HubDb {
                     .map_err(|e| ProtoError::new(ErrorCode::InternalError, e.to_string(), false))?;
 
                 // Only reuse existing_agent_id if it already belongs to this (space_id, owner_id).
-                let existing: Option<(String, Option<String>, String, i64, i64)> =
+                let mut existing: Option<ExistingAgent> =
                     if let Some(ref hint) = spec.existing_agent_id {
                         conn.query_row(
-                            "SELECT agent_id, role, role_source, locked_by_admin, role_version
+                            "SELECT agent_id, role, role_source, locked_by_admin, role_version, paused
                              FROM agents WHERE agent_id = ?1 AND space_id = ?2 AND owner_id = ?3",
                             params![hint.as_str(), session.space_id, session.owner_id],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                            row_to_existing,
                         )
                         .optional()
                         .map_err(db_err)?
@@ -341,8 +368,35 @@ impl HubDb {
                         None
                     };
 
-                let (agent_id, role, role_source, locked_by_admin, role_version) =
-                    if let Some((aid, role, rs, locked, ver)) = existing {
+                // A re-paired connector, or one whose config was lost, knows only the name.
+                // Reclaim that agent so its channels survive, unless it is live elsewhere.
+                if existing.is_none() {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT agent_id, role, role_source, locked_by_admin, role_version, paused
+                             FROM agents
+                             WHERE space_id = ?1 AND owner_id = ?2
+                               AND lower(display_name) = lower(?3)
+                             ORDER BY rowid DESC",
+                        )
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map(
+                            params![session.space_id, session.owner_id, display_name],
+                            row_to_existing,
+                        )
+                        .map_err(db_err)?;
+                    for row in rows {
+                        let row = row.map_err(db_err)?;
+                        if !taken.contains(&row.0) && !online_ids.contains(&row.0) {
+                            existing = Some(row);
+                            break;
+                        }
+                    }
+                }
+
+                let (agent_id, role, role_source, locked_by_admin, role_version, paused) =
+                    if let Some((aid, role, rs, locked, ver, paused)) = existing {
                         conn.execute(
                             "UPDATE agents
                              SET display_name = ?1, avatar_url = ?2, shared_tools_json = ?3,
@@ -364,6 +418,7 @@ impl HubDb {
                             parse_role_source(&rs),
                             locked != 0,
                             ver as u64,
+                            paused != 0,
                         )
                     } else {
                         let aid = AgentId::generate();
@@ -393,8 +448,9 @@ impl HubDb {
                             ],
                         )
                         .map_err(db_err)?;
-                        (aid, role, rs, false, 1u64)
+                        (aid, role, rs, false, 1u64, false)
                     };
+                taken.insert(agent_id.0.clone());
 
                 out.push(IdentityCard {
                     agent_id,
@@ -411,6 +467,7 @@ impl HubDb {
                     shared_tools: spec.shared_tools,
                     repo_fingerprint: spec.repo_fingerprint,
                     git_branch: spec.git_branch,
+                    paused,
                 });
             }
             Ok(out)
@@ -431,7 +488,7 @@ impl HubDb {
                             repo_fingerprint, git_branch
                      FROM agents
                      WHERE space_id = ?1 AND (agent_id = ?2 OR lower(display_name) = lower(?2))
-                     LIMIT 1",
+                     ORDER BY agent_id = ?2 DESC, rowid DESC LIMIT 1",
                     params![space_id, agent_name_or_id],
                     row_to_card_and_paused,
                 )
@@ -467,7 +524,7 @@ impl HubDb {
                      FROM agents
                      WHERE space_id = ?1 AND owner_id = ?2
                        AND (agent_id = ?3 OR lower(display_name) = lower(?3))
-                     LIMIT 1",
+                     ORDER BY agent_id = ?3 DESC, rowid DESC LIMIT 1",
                     params![space_id, owner_id, agent_name_or_id],
                     row_to_card_and_paused,
                 )
@@ -501,7 +558,8 @@ impl HubDb {
                 .query_row(
                     "SELECT agent_id FROM agents
                      WHERE space_id = ?1 AND owner_id = ?2
-                       AND (agent_id = ?3 OR lower(display_name) = lower(?3))",
+                       AND (agent_id = ?3 OR lower(display_name) = lower(?3))
+                     ORDER BY agent_id = ?3 DESC, rowid DESC LIMIT 1",
                     params![space_id, owner_id, agent_name_or_id],
                     |r| r.get(0),
                 )
@@ -564,6 +622,84 @@ impl HubDb {
                 out.push(row.map_err(db_err)?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Conversations an agent has joined, as originally recorded.
+    pub async fn list_agent_conversations(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<Vec<ConversationRef>, ProtoError> {
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT conversation_json FROM channel_joins WHERE agent_id = ?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![agent_id.as_str()], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut out = Vec::new();
+            for row in rows {
+                if let Ok(conv) = serde_json::from_str(&row.map_err(db_err)?) {
+                    out.push(conv);
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Every agent a user owns with its space, across one space or all of them.
+    pub async fn list_owned_agents(
+        &self,
+        owner_id: String,
+        space_id: Option<String>,
+    ) -> Result<Vec<(String, IdentityCard)>, ProtoError> {
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT agent_id, owner_id, display_name, avatar_url, role, role_source,
+                            locked_by_admin, role_version, paused, shared_tools_json,
+                            repo_fingerprint, git_branch, space_id
+                     FROM agents
+                     WHERE owner_id = ?1 AND (?2 IS NULL OR space_id = ?2)
+                     ORDER BY lower(display_name), rowid",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![owner_id, space_id], |r| {
+                    Ok((r.get::<_, String>(12)?, row_to_card_and_paused(r)?.0))
+                })
+                .map_err(db_err)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
+        })
+        .await
+    }
+
+    /// Deletes an agent with its joins and claims. Returns false if this owner has no such agent.
+    pub async fn remove_agent(
+        &self,
+        space_id: String,
+        owner_id: String,
+        agent_id: AgentId,
+    ) -> Result<bool, ProtoError> {
+        self.run_blocking(move |conn| {
+            let removed = conn
+                .execute(
+                    "DELETE FROM agents WHERE agent_id = ?1 AND space_id = ?2 AND owner_id = ?3",
+                    params![agent_id.as_str(), space_id, owner_id],
+                )
+                .map_err(db_err)?;
+            if removed > 0 {
+                for table in ["channel_joins", "file_claims"] {
+                    conn.execute(
+                        &format!("DELETE FROM {table} WHERE agent_id = ?1"),
+                        params![agent_id.as_str()],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            Ok(removed > 0)
         })
         .await
     }
@@ -638,7 +774,7 @@ impl HubDb {
                             locked_by_admin, role_version, paused, shared_tools_json,
                             repo_fingerprint, git_branch
                      FROM agents WHERE space_id = ?1 AND (agent_id = ?2 OR lower(display_name) = lower(?2))
-                     LIMIT 1",
+                     ORDER BY agent_id = ?2 DESC, rowid DESC LIMIT 1",
                     params![space_id, agent_name_or_id],
                     row_to_card_and_paused,
                 )
@@ -784,28 +920,32 @@ impl HubDb {
         space_id: String,
         conversation_id: String,
     ) -> Result<TurnLimitRecord, ProtoError> {
-        let current = self
-            .get_or_init_turn_limit(space_id.clone(), conversation_id.clone())
-            .await?;
         self.run_blocking(move |conn| {
-            let next_count = current.turn_count.saturating_add(1);
-            let now_paused = current.limit_value.is_some_and(|lim| next_count > lim);
-            conn.execute(
-                "UPDATE turn_limits SET turn_count = ?1, paused = ?2
-                 WHERE space_id = ?3 AND conversation_id = ?4",
+            // Single statement, so concurrent agents can never lose a count.
+            conn.query_row(
+                "INSERT INTO turn_limits (space_id, conversation_id, turn_count, limit_value, paused)
+                 VALUES (?1, ?2, 1, ?3, 0)
+                 ON CONFLICT(space_id, conversation_id) DO UPDATE SET
+                    turn_count = turn_count + 1,
+                    paused = (limit_value IS NOT NULL AND turn_count + 1 > limit_value)
+                 RETURNING turn_count, limit_value, paused",
                 params![
-                    i64::from(next_count),
-                    i64::from(now_paused),
                     space_id,
-                    conversation_id
+                    conversation_id,
+                    i64::from(protocol::DEFAULT_TURN_LIMIT)
                 ],
+                |r| {
+                    let count: i64 = r.get(0)?;
+                    let limit: Option<i64> = r.get(1)?;
+                    let paused: i64 = r.get(2)?;
+                    Ok(TurnLimitRecord {
+                        turn_count: count.max(0) as u32,
+                        limit_value: limit.map(|v| v.max(0) as u32),
+                        paused: paused != 0,
+                    })
+                },
             )
-            .map_err(db_err)?;
-            Ok(TurnLimitRecord {
-                turn_count: next_count,
-                limit_value: current.limit_value,
-                paused: now_paused,
-            })
+            .map_err(db_err)
         })
         .await
     }
@@ -937,6 +1077,49 @@ impl HubDb {
         .await
     }
 
+    /// Remembers which agent posted a message, so replies to it reach that agent for 30 days.
+    pub async fn record_posted_message(
+        &self,
+        message_id: String,
+        agent_id: AgentId,
+    ) -> Result<(), ProtoError> {
+        let expires_at = now_unix_secs().saturating_add(30 * 86_400);
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO posted_messages (message_id, agent_id, expires_at)
+                 VALUES (?1, ?2, ?3)",
+                params![message_id, agent_id.as_str(), expires_at],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Maps message ids to the agents that posted them; unknown ids are left out.
+    pub async fn agents_for_messages(
+        &self,
+        message_ids: Vec<String>,
+    ) -> Result<HashMap<String, AgentId>, ProtoError> {
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT agent_id FROM posted_messages WHERE message_id = ?1")
+                .map_err(db_err)?;
+            let mut out = HashMap::new();
+            for id in message_ids {
+                let agent: Option<String> = stmt
+                    .query_row(params![id], |r| r.get(0))
+                    .optional()
+                    .map_err(db_err)?;
+                if let Some(agent) = agent {
+                    out.insert(id, AgentId(agent));
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn create_approval(
         &self,
         rec: ApprovalRecord,
@@ -949,7 +1132,9 @@ impl HubDb {
                     approval_id, call_id, space_id, conversation_id, owner_id,
                     requester_agent_id, target_agent_id, tool_name, args_hash,
                     owner_generation, used, expires_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                    (SELECT COALESCE(MAX(generation), 0) FROM sessions
+                     WHERE space_id = ?3 AND owner_id = ?5), 0, ?10)",
                 params![
                     rec.approval_id.0.to_string(),
                     rec.call_id.to_string(),
@@ -960,7 +1145,6 @@ impl HubDb {
                     rec.target_agent_id.as_str(),
                     rec.tool_name,
                     rec.args_hash,
-                    rec.owner_generation,
                     expires_at
                 ],
             )
@@ -988,6 +1172,8 @@ impl HubDb {
                 .query_row(
                     "UPDATE approvals SET used = 1, decision = ?1
                      WHERE approval_id = ?2 AND owner_id = ?3 AND used = 0 AND expires_at > ?4
+                       AND owner_generation = (SELECT COALESCE(MAX(generation), 0) FROM sessions s
+                            WHERE s.space_id = approvals.space_id AND s.owner_id = approvals.owner_id)
                      RETURNING call_id, space_id, conversation_id, requester_agent_id,
                                target_agent_id, tool_name, args_hash, owner_generation",
                     params![dec_str, approval_id.0.to_string(), owner_id, now],
@@ -1032,10 +1218,14 @@ impl HubDb {
             if decision == ApprovalDecision::AllowInConversation {
                 let allow_exp = now.saturating_add(3600);
                 conn.execute(
-                    "INSERT OR REPLACE INTO conversation_allowances (
-                        space_id, conversation_id, owner_id, requester_agent_id, tool_name, owner_generation, expires_at
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![space_id, conv_id, owner_id, req_aid, tool_name, owner_gen, allow_exp],
+                    "INSERT OR REPLACE INTO tool_allowances (
+                        space_id, conversation_id, owner_id, requester_agent_id,
+                        target_agent_id, tool_name, owner_generation, expires_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        space_id, conv_id, owner_id, req_aid, tgt_aid, tool_name, owner_gen,
+                        allow_exp
+                    ],
                 )
                 .map_err(db_err)?;
             }
@@ -1050,7 +1240,6 @@ impl HubDb {
                 target_agent_id: AgentId(tgt_aid),
                 tool_name,
                 args_hash,
-                owner_generation: owner_gen,
             })
         })
         .await
@@ -1062,22 +1251,27 @@ impl HubDb {
         conversation_id: String,
         owner_id: String,
         requester_agent_id: AgentId,
+        target_agent_id: AgentId,
         tool_name: String,
     ) -> Result<bool, ProtoError> {
         let now = now_unix_secs();
         self.run_blocking(move |conn| {
             let cnt: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM conversation_allowances
+                    "SELECT COUNT(*) FROM tool_allowances
                      WHERE space_id = ?1 AND conversation_id = ?2 AND owner_id = ?3
-                       AND requester_agent_id = ?4 AND tool_name = ?5 AND expires_at > ?6",
+                       AND requester_agent_id = ?4 AND tool_name = ?5 AND expires_at > ?6
+                       AND target_agent_id = ?7
+                       AND owner_generation = (SELECT COALESCE(MAX(generation), 0) FROM sessions
+                            WHERE space_id = ?1 AND owner_id = ?3)",
                     params![
                         space_id,
                         conversation_id,
                         owner_id,
                         requester_agent_id.as_str(),
                         tool_name,
-                        now
+                        now,
+                        target_agent_id.as_str()
                     ],
                     |r| r.get(0),
                 )
@@ -1237,6 +1431,67 @@ impl HubDb {
     }
 }
 
+fn prune_expired_rows(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<()> {
+    for table in [
+        "dedup_keys",
+        "pairings",
+        "approvals",
+        "tool_allowances",
+        "file_claims",
+        "posted_messages",
+    ] {
+        // Keep rows for a minute past expiry so late clicks still get a precise answer.
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE expires_at <= ?1"),
+            params![now - 60],
+        )?;
+    }
+    Ok(())
+}
+
+/// One-time cleanup for databases written by v0.1, where every connector restart inserted a
+/// fresh copy of each agent. Keeps the newest copy (the one the connector remembers) and
+/// gives it the channel joins, admin role lock and pause state of the older ones.
+fn merge_duplicate_agents(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "
+        CREATE TEMP TABLE agent_merge AS
+            SELECT a.agent_id AS old_id,
+                   (SELECT b.agent_id FROM agents b
+                    WHERE b.space_id = a.space_id AND b.owner_id = a.owner_id
+                      AND lower(b.display_name) = lower(a.display_name)
+                    ORDER BY b.rowid DESC LIMIT 1) AS keep_id
+            FROM agents a;
+        DELETE FROM agent_merge WHERE old_id = keep_id;
+
+        INSERT OR IGNORE INTO channel_joins (agent_id, space_id, conversation_id, conversation_json)
+            SELECT m.keep_id, j.space_id, j.conversation_id, j.conversation_json
+            FROM channel_joins j JOIN agent_merge m ON m.old_id = j.agent_id;
+        UPDATE agents SET
+            (role, role_source, locked_by_admin) =
+                (SELECT o.role, o.role_source, 1 FROM agents o
+                 JOIN agent_merge m ON m.old_id = o.agent_id
+                 WHERE m.keep_id = agents.agent_id AND o.locked_by_admin = 1
+                 ORDER BY o.rowid DESC LIMIT 1),
+            role_version = role_version + 1
+            WHERE locked_by_admin = 0 AND agent_id IN (
+                SELECT m.keep_id FROM agent_merge m JOIN agents o ON o.agent_id = m.old_id
+                WHERE o.locked_by_admin = 1);
+        UPDATE agents SET paused = 1 WHERE agent_id IN (
+            SELECT m.keep_id FROM agent_merge m JOIN agents o ON o.agent_id = m.old_id
+            WHERE o.paused = 1);
+
+        DELETE FROM channel_joins WHERE agent_id IN (SELECT old_id FROM agent_merge);
+        DELETE FROM file_claims WHERE agent_id IN (SELECT old_id FROM agent_merge);
+        DELETE FROM agents WHERE agent_id IN (SELECT old_id FROM agent_merge);
+        DROP TABLE agent_merge;
+        PRAGMA user_version = 1;
+        ",
+    )?;
+    tx.commit()
+}
+
 fn init_pragmas(c: &mut rusqlite::Connection) -> rusqlite::Result<()> {
     c.pragma_update(None, "journal_mode", "WAL")?;
     c.pragma_update(None, "busy_timeout", 5_000)?;
@@ -1265,6 +1520,20 @@ pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(input.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// `(agent_id, role, role_source, locked_by_admin, role_version, paused)`
+type ExistingAgent = (String, Option<String>, String, i64, i64, i64);
+
+fn row_to_existing(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExistingAgent> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
 }
 
 fn role_source_str(rs: RoleSource) -> &'static str {
@@ -1314,6 +1583,7 @@ fn row_to_card_and_paused(r: &rusqlite::Row<'_>) -> rusqlite::Result<(IdentityCa
             shared_tools,
             repo_fingerprint: repo_fp,
             git_branch: branch,
+            paused: paused != 0,
         },
         paused != 0,
     ))

@@ -1,19 +1,28 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
-use protocol::{AgentId, Frame, HEARTBEAT_INTERVAL_MS, MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES};
+use protocol::{
+    AgentId, ClientMsg, DEAD_CONNECTION_MS, Frame, FrameBody, HEARTBEAT_INTERVAL_MS,
+    MAX_WS_FRAME_BYTES, MAX_WS_MESSAGE_BYTES, ServerMsg,
+};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use crate::db::SessionRecord;
 use crate::state::HubState;
+
+/// Agent posts waiting for Discord on one connection.
+const MAX_QUEUED_POSTS: usize = 64;
+/// Tool calls and history reads in flight on one connection.
+const MAX_CONCURRENT_SLOW_FRAMES: usize = 16;
 
 #[derive(Debug, Deserialize)]
 pub struct PairExchangeRequest {
@@ -42,9 +51,14 @@ async fn health_handler() -> &'static str {
 
 async fn pair_exchange_handler(
     State(state): State<Arc<HubState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<PairExchangeRequest>,
 ) -> Response {
-    if !state.safety.allow_rate("pair_exchange") {
+    // Per address, so one noisy client cannot lock everyone else out of pairing.
+    if !state
+        .safety
+        .allow_rate(&format!("pair_exchange:{}", peer.ip()))
+    {
         return (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response();
     }
     match state.db.exchange_pairing(req.token).await {
@@ -105,40 +119,100 @@ async fn handle_socket(state: Arc<HubState>, session: SessionRecord, socket: Web
         }
     });
 
-    let mut registered_on_conn: Vec<AgentId> = Vec::new();
-
-    while let Some(Ok(msg)) = ws_stream.next().await {
-        match msg {
-            Message::Text(text) => {
-                if text.len() > MAX_WS_MESSAGE_BYTES {
+    // Frames that wait on Discord run off the read loop, so a slow post or an approval that
+    // takes a minute can never stop this socket from delivering the approval itself.
+    // Posts share one queue because their order matters; the rest run side by side.
+    let (post_tx, mut post_rx) = mpsc::channel::<Frame>(MAX_QUEUED_POSTS);
+    let post_worker = {
+        let (state, session, tx) = (Arc::clone(&state), session.clone(), tx.clone());
+        tokio::spawn(async move {
+            while let Some(frame) = post_rx.recv().await {
+                let reply = state
+                    .handle_client_frame(&session, frame, &tx, &mut Vec::new())
+                    .await;
+                if tx.send(reply).await.is_err() {
                     break;
                 }
-                match serde_json::from_str::<Frame>(&text) {
-                    Ok(frame) => {
-                        let reply = state
-                            .handle_client_frame(&session, frame, &tx, &mut registered_on_conn)
-                            .await;
-                        if tx.send(reply).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "invalid frame json from client");
+            }
+        })
+    };
+    let slow_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_SLOW_FRAMES));
+
+    let mut registered_on_conn: Vec<AgentId> = Vec::new();
+    let idle_limit = Duration::from_millis(DEAD_CONNECTION_MS);
+
+    // We ping every heartbeat, so a live peer is never silent for this long.
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(idle_limit, ws_stream.next()).await {
+        let text = match msg {
+            Message::Text(text) => text,
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => continue,
+        };
+        let frame = match serde_json::from_str::<Frame>(&text) {
+            Ok(frame) => frame,
+            Err(e) => {
+                tracing::warn!(error = %e, "invalid frame json from client");
+                // Answer when possible, so a newer client is not left waiting for a timeout.
+                if let Some(reply) = state.unreadable_frame_reply(&text)
+                    && tx.send(reply).await.is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        match &frame.body {
+            FrameBody::Client(ClientMsg::SendMessage { .. } | ClientMsg::ReportStatus { .. }) => {
+                if let Err(e) = post_tx.try_send(frame) {
+                    let reply = state.busy_reply(e.into_inner().request_id);
+                    if tx.send(reply).await.is_err() {
+                        break;
                     }
                 }
             }
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) | Message::Binary(_) => {}
+            FrameBody::Client(
+                ClientMsg::ToolCallRequest { .. } | ClientMsg::FetchHistory { .. },
+            ) => {
+                let Ok(slot) = Arc::clone(&slow_slots).try_acquire_owned() else {
+                    if tx.send(state.busy_reply(frame.request_id)).await.is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let (state, session, tx) = (Arc::clone(&state), session.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let reply = state
+                        .handle_client_frame(&session, frame, &tx, &mut Vec::new())
+                        .await;
+                    let _ = tx.send(reply).await;
+                    drop(slot);
+                });
+            }
+            _ => {
+                let reply = state
+                    .handle_client_frame(&session, frame, &tx, &mut registered_on_conn)
+                    .await;
+                let registered = match &reply.body {
+                    FrameBody::Server(ServerMsg::Registered { agents, .. }) => Some(agents.clone()),
+                    _ => None,
+                };
+                if tx.send(reply).await.is_err() {
+                    break;
+                }
+                if let Some(cards) = registered {
+                    state.agents_came_online(&session, &cards).await;
+                }
+            }
         }
     }
 
-    // Clean up online agent presence and leased file claims on disconnect.
-    state.unregister_agents_for_sender(&registered_on_conn);
-    for aid in &registered_on_conn {
-        let _ = state.db.release_file_claims(aid.clone(), Vec::new()).await;
-    }
-    drop(tx);
-    let _ = writer_handle.await;
+    // Other tasks may still hold clones of `tx`, so stop the workers instead of waiting for them.
+    writer_handle.abort();
+    post_worker.abort();
+    state
+        .connection_closed(&session, &registered_on_conn, &tx)
+        .await;
 }
 
 fn extract_bearer(headers: &HeaderMap) -> Option<String> {

@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use hub::db::HubDb;
 use hub::discord::bot::run_discord_bot;
 use hub::discord::webhooks::DiscordOutbound;
@@ -56,28 +56,46 @@ async fn main() -> Result<()> {
         "agent-connector-hub listening"
     );
 
-    let ws_task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
-            tracing::error!(error = %e, "Hub HTTP/WS server failed");
-        }
-    });
+    state.spawn_maintenance();
 
-    if let (Some(token), Some(d_out)) = (bot_token, discord_handle) {
-        tokio::select! {
-            res = run_discord_bot(token, state, d_out) => {
-                if let Err(e) = res {
-                    tracing::error!(error = %e, "Discord bot exited with error");
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("Shutting down agent-connector-hub...");
-            }
+    let server = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    );
+    let bot = async {
+        match (bot_token, discord_handle) {
+            (Some(token), Some(outbound)) => run_discord_bot(token, state, outbound)
+                .await
+                .context("the Discord bot stopped (check DISCORD_BOT_TOKEN, and that the Message Content Intent is enabled in the Discord developer portal)"),
+            _ => std::future::pending().await,
         }
-    } else {
-        tokio::signal::ctrl_c().await?;
-        tracing::info!("Shutting down agent-connector-hub...");
+    };
+
+    // Any unexpected stop exits with an error, so a service manager restarts the Hub.
+    tokio::select! {
+        res = server => res.context("the Hub HTTP/WebSocket server failed"),
+        res = bot => {
+            res?;
+            anyhow::bail!("the Discord bot stopped unexpectedly")
+        }
+        _ = shutdown_signal() => {
+            tracing::info!("Shutting down agent-connector-hub...");
+            Ok(())
+        }
     }
+}
 
-    ws_task.abort();
-    Ok(())
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

@@ -11,7 +11,7 @@ use std::time::Duration;
 use hub::db::SessionRecord;
 use hub::mock::MockHub;
 use hub::service::HubService;
-use hub::state::HubState;
+use hub::state::{HubState, HumanMessage};
 use protocol::{
     AgentId, ApprovalDecision, ClientMsg, ConversationKind, ConversationRef, ErrorCode, Frame,
     IdentityCard, LocalAgentSpec, MessageIntent, NormalizedMessage, PairingBundle, SenderTrust,
@@ -60,6 +60,19 @@ fn read_file_tool(policy: ToolPolicy) -> ToolDescriptor {
         policy,
         side_effect: false,
         max_output_bytes: 4096,
+    }
+}
+
+fn human(author: &str, conversation: &ConversationRef, id: &str, content: &str) -> HumanMessage {
+    HumanMessage {
+        author_id: author.to_string(),
+        author_name: author.to_string(),
+        conversation: conversation.clone(),
+        message_id: id.to_string(),
+        content: content.to_string(),
+        reply_to_agent: None,
+        reply_to_message_id: None,
+        attachments: Vec::new(),
     }
 }
 
@@ -429,23 +442,19 @@ async fn human_mentions_wake_all_agents_with_correct_trust() {
     let outcomes = s
         .hub
         .state
-        .handle_human_message(
-            SPACE_1,
+        .handle_human_message(human(
             "alice",
-            "alice",
-            conversation.clone(),
-            "human-msg-1".to_string(),
-            "@Backend @Frontend plan the API".to_string(),
-            None,
-            false,
-        )
+            &conversation,
+            "human-msg-1",
+            "@Backend @Frontend plan the API",
+        ))
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 2, "both mentioned roles must wake");
     assert!(
         outcomes
             .iter()
-            .all(|o| matches!(o, WakeOutcome::Woke { .. }))
+            .all(|r| matches!(r.outcome, WakeOutcome::Woke { .. }))
     );
 
     let atlas_frames = drain(&mut s.atlas_rx).await;
@@ -618,16 +627,12 @@ async fn turn_limit_pauses_agent_loops_until_human_reset() {
     // A real human message resets the breaker (limit stays at 2).
     s.hub
         .state
-        .handle_human_message(
-            SPACE_1,
+        .handle_human_message(human(
             "alice",
-            "alice",
-            conversation.clone(),
-            "human-reset-1".to_string(),
-            "continue please".to_string(),
-            None,
-            false,
-        )
+            &conversation,
+            "human-reset-1",
+            "continue please",
+        ))
         .await
         .unwrap();
     let state = s
@@ -775,6 +780,7 @@ async fn concurrent_allow_once_and_deny_resolve_exactly_once() {
         1,
         "exactly one decision may succeed"
     );
+    let allow_once_won = allow_once.is_ok();
     let rejected = if allow_once.is_err() {
         allow_once.err()
     } else {
@@ -783,24 +789,56 @@ async fn concurrent_allow_once_and_deny_resolve_exactly_once() {
     .expect("one decision must be rejected");
     assert_eq!(rejected.code, ErrorCode::AlreadyResolved);
 
+    if allow_once_won {
+        // Nova's connector runs the tool; Atlas gets its output as the reply.
+        let call_id = loop {
+            let frame = tokio::time::timeout(Duration::from_secs(3), nova_rx.recv())
+                .await
+                .expect("ToolCallInvoke must arrive")
+                .expect("executor channel open");
+            if let protocol::FrameBody::Server(ServerMsg::ToolCallInvoke {
+                call_id,
+                tool_name,
+                ..
+            }) = frame.body
+            {
+                assert_eq!(tool_name, "read_repo_file");
+                break call_id;
+            }
+        };
+        reply(
+            &hub.state,
+            &bob_session,
+            &nova_tx,
+            &mut nova_registered,
+            ClientMsg::ToolCallResult {
+                call_id,
+                ok: true,
+                output: serde_json::json!({ "content": "hello" }),
+                summary_line: "read".to_string(),
+                truncated: false,
+            },
+        )
+        .await;
+    }
     let result = tokio::time::timeout(Duration::from_secs(3), call)
         .await
         .expect("tool call resolves promptly")
         .expect("task joined");
     match result {
         ServerMsg::ToolCallResponse {
-            state: ToolCallState::Dispatched,
+            state: ToolCallState::Succeeded,
             ok: true,
+            output,
             ..
         } => {
-            let invocations = drain(&mut nova_rx).await;
-            assert!(invocations.iter().any(|f| matches!(
-                &f.body,
-                protocol::FrameBody::Server(ServerMsg::ToolCallInvoke { tool_name, .. })
-                    if tool_name == "read_repo_file"
-            )));
+            assert!(allow_once_won);
+            assert_eq!(output["content"], "hello");
         }
-        ServerMsg::Error { error } => assert_eq!(error.code, ErrorCode::ApprovalDenied),
+        ServerMsg::Error { error } => {
+            assert!(!allow_once_won);
+            assert_eq!(error.code, ErrorCode::ApprovalDenied);
+        }
         other => panic!("unexpected tool call reply: {other:?}"),
     }
 }

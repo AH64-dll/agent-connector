@@ -275,6 +275,17 @@ pub enum ClientMsg {
         agent_id: AgentId,
         claim_ids: Vec<Uuid>,
     },
+    /// Pauses or resumes one of the session owner's agents.
+    /// Only send this when the Hub advertises `FEATURE_SET_PAUSED`.
+    SetPaused {
+        agent_id: AgentId,
+        paused: bool,
+    },
+    /// Permanently removes one of the session owner's agents from the Hub.
+    /// Only send this when the Hub advertises `FEATURE_REMOVE_AGENT`.
+    RemoveAgent {
+        agent_id: AgentId,
+    },
     CursorCommit {
         agent_id: AgentId,
         conversation: ConversationRef,
@@ -295,6 +306,9 @@ pub enum ServerMsg {
         node_id: String,
         max_frame_bytes: usize,
         max_message_bytes: usize,
+        /// Optional capabilities; empty for older Hubs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<String>,
     },
     Registered {
         session_token: String,
@@ -328,6 +342,9 @@ pub enum ServerMsg {
         conversation: ConversationRef,
         epoch: u64,
         peers: Vec<PeerView>,
+        /// Human-readable label such as `#general`, when the transport knows it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_name: Option<String>,
     },
     RoleUpdated {
         card: IdentityCard,
