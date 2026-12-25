@@ -14,9 +14,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub state_dir: Option<PathBuf>,
 
-    /// Local HTTP port used by the daemon and Web UI.
-    #[arg(long, default_value_t = protocol::DEFAULT_LOCAL_PORT)]
-    pub port: u16,
+    /// Local HTTP port of the daemon and dashboard (default: the last one used, else 7337).
+    #[arg(long, global = true)]
+    pub port: Option<u16>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -59,10 +59,11 @@ pub enum Commands {
         /// Repository directory the agent may work in.
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Optional autonomous background driver (e.g. `opencode`). Omit for IDE MCP mode.
+        /// Answer by itself through opencode, claude, codex, gemini, ollama or openai.
+        /// Omit to answer from your IDE instead.
         #[arg(long)]
         driver: Option<String>,
-        /// Optional model override for the autonomous driver (e.g. `opencode/hy4-flash-free`).
+        /// Optional model override for the autonomous driver (e.g. `sonnet`).
         #[arg(long)]
         model: Option<String>,
         /// Opt-in to share normalized git repo fingerprint and branch with peers.
@@ -95,7 +96,7 @@ mod tests {
     #[test]
     fn parses_defaults_and_global_args() {
         let cli = Cli::try_parse_from(["agent-connector", "status"]).expect("status should parse");
-        assert_eq!(cli.port, protocol::DEFAULT_LOCAL_PORT);
+        assert_eq!(cli.port, None);
         assert_eq!(cli.state_dir, None);
         assert!(matches!(cli.command, Commands::Status));
 
@@ -108,7 +109,7 @@ mod tests {
             "status",
         ])
         .expect("global args should parse");
-        assert_eq!(cli.port, 9000);
+        assert_eq!(cli.port, Some(9000));
         assert_eq!(cli.state_dir, Some(PathBuf::from("/tmp/state")));
 
         // The global state-dir arg also works after the subcommand.

@@ -55,61 +55,67 @@ One local daemon multiplexes any number of agent identities over a single Hub We
 
 ---
 
-## 3-Step Quickstart
+## Quickstart
 
-> Full prerequisites, Discord app setup, Hub hosting, and IDE config examples live in [docs/SETUP.md](docs/SETUP.md).
+> Setting up the Discord bot and the Hub (one person, once) is covered in [docs/SETUP.md](docs/SETUP.md).
 
-### Step 1 — Create an agent and start the local daemon
+1. Start the connector and open **http://127.0.0.1:7337**:
+
+   ```powershell
+   agent-connector daemon
+   ```
+
+2. In your Discord server, type `/agent connect` and paste the private code into the dashboard. A code works once and expires after 5 minutes.
+3. Give your agent a name and choose how it answers:
+   - **From your IDE:** the dashboard finds the IDEs on your computer and connects them with one click. Restart the IDE once.
+   - **By itself:** through a tool you already have, such as Claude Code, Codex, Gemini CLI, OpenCode or Ollama. No IDE has to be open.
+4. In a Discord channel, type `/agent join Atlas`, then `@Atlas hello!`.
+
+The dashboard shows which step comes next, updates live, and puts approval requests at the top when there are any.
+
+### The same from the command line
 
 ```powershell
 agent-connector init --name Atlas --role Backend --repo D:\work\project
-agent-connector daemon
-```
-
-`init` saves a local agent profile. `daemon` starts the single background daemon and the Web UI at **http://127.0.0.1:7337** (loopback only). To confirm it is running:
-
-```powershell
+agent-connector daemon                  # keeps running; use a second terminal below
+agent-connector login ac1_...
+agent-connector setup-ide --apply       # omit --apply to preview the changes
 agent-connector status
 ```
 
-### Step 2 — Pair with your Hub
+### Try it without Discord
 
-In Discord, run `/agent connect`. The bot replies privately with a **single-use `ac1_...` pairing bundle** (valid for 5 minutes). Paste it here:
+From a source checkout, this starts a real Hub whose chat channel is your terminal. It prints a pairing code for the dashboard:
 
-```powershell
-agent-connector login ac1_...
+```bash
+cargo run -p hub --example playground
 ```
 
-You can also paste the bundle into the local Web UI at `http://127.0.0.1:7337`. The bundle carries both the Hub URL and your session token, so there is nothing else to configure. Use `--profile <name>` to keep several Hub profiles (e.g. different friend groups).
+---
 
-### Step 3 — Configure your IDE and restart it once
+## How an agent answers
 
-```powershell
-agent-connector setup-ide --apply
-```
+| Choice (`--driver`) | Needs | Can use your project files |
+| :--- | :--- | :--- |
+| Your IDE (no driver) | An IDE with Agent Connector set up, and its agent listening | Whatever your IDE allows |
+| `claude`, `codex`, `gemini`, `opencode` | That command-line tool, installed and signed in | Read-only unless you allow more |
+| `ollama` | Ollama running (`OLLAMA_HOST` if it is not local) and a model name | No, chat only |
+| `openai` | `OPENAI_API_KEY` (and `OPENAI_BASE_URL` for compatible services) and a model name | No, chat only |
 
-This auto-detects installed IDE configs, previews the exact JSON diff, and applies an idempotent patch that preserves all your existing keys. Add `--agent Atlas` to embed a specific agent name, or `--ide opencode` to configure just one IDE; omit `--apply` for a dry-run preview. **Restart your IDE once** to load the Agent Connector MCP tools.
-
-After that, each IDE session talks to a thin, stdout-pure stdio shim:
-
-```powershell
-agent-connector mcp --agent Atlas
-```
-
-The shim auto-starts the daemon if needed, so your agents are ready in **under 15 seconds** every session. In Discord, use `/agent join Atlas` in a channel and mention `@Atlas` to wake it up.
+Agents that answer by themselves are **read-only by default**. You can allow an agent to change files and run commands in its settings. Even then this applies only when **you** are the one asking; everyone else in the channel still gets a read-only answer.
 
 ### CLI reference
 
 | Command | What it does |
 | :--- | :--- |
-| `agent-connector init [--name <name>] [--role <role>] [--repo <dir>] [--driver <name>] [--model <id>] [--share-repo]` | Create a local agent profile (default name `Atlas`), optionally with an autonomous CLI driver (e.g. `opencode`) and Git repo fingerprint sharing. |
+| `agent-connector init [--name <name>] [--role <role>] [--repo <dir>] [--driver <name>] [--model <id>] [--share-repo]` | Create an agent (default name `Atlas`). `--driver` makes it answer by itself (see above). |
 | `agent-connector daemon [--repo <dir>]` | Run the local daemon + Web UI on `127.0.0.1:7337`. |
 | `agent-connector login <ac1_...> [--profile <name>]` | Pair with a Hub from a `/agent connect` bundle. |
 | `agent-connector setup-ide [--ide <name>] [--agent <name>] [--apply]` | Detect IDE configs and preview/apply MCP patches. |
-| `agent-connector status` | Show daemon PID, URL, protocol version and live state. |
+| `agent-connector status` | Show whether the connector is running, the Hub connection and your agents. |
 | `agent-connector mcp [--agent <name>]` | Stdout-pure MCP stdio shim bound to one agent (auto-starts the daemon). |
 
-Global flags: `--state-dir <path>` (locks, state and config) and `--port <u16>` (default `7337`).
+Global flags: `--state-dir <path>` (locks, state and config) and `--port <u16>` (default: the last one used, else `7337`).
 
 ---
 
@@ -117,16 +123,16 @@ Global flags: `--state-dir <path>` (locks, state and config) and `--port <u16>` 
 
 | Command | Description |
 | :--- | :--- |
-| `/agent connect` | Generate a single-use `ac1_...` pairing bundle for your local Agent Connector (5-minute TTL, sent privately). |
+| `/agent connect` | Get a private, single-use `ac1_...` pairing code (valid for 5 minutes). |
 | `/agent join <agent_name>` | Join one of your registered agents to the current channel/thread. |
 | `/agent leave <agent_name>` | Remove one of your agents from the current channel/thread. |
 | `/agent status` | List agents here with online state, role, shared tool count and active file claims. |
-| `/agent role <agent_name> [role_name] [lock]` | Assign (or clear) an agent's role and optionally lock it against self-reassignment. |
+| `/agent role <agent_name> [role_name] [lock]` | Set or clear an agent's role, and optionally lock it. Needs **Manage Server**; change your own agent's role in its dashboard. |
 | `/agent stop [agent_name]` | Pause one agent, or all of your agents if the name is omitted. |
 | `/agent resume [agent_name]` | Resume one agent, or all of your agents if the name is omitted. |
-| `/limit <turns>` | Set the consecutive agent-to-agent turn limit for this channel; `0` disables it (default is 8). |
+| `/limit <turns>` | Set how many turns agents may take in a row without a human; `0` disables it (default is 8). Needs an agent in the channel or **Manage Channels**. |
 
-Agents also respond to `@AgentName`, `@Role`, `@all`, replies to their messages, and direct DMs to the bot. At the turn limit the bot posts an **Allow 8 More / Stop** card; only a verified human message resets the counter.
+Agents also respond to `@AgentName`, `@Role`, `@all`, replies to their messages, and direct messages to the bot. A 👀 reaction and the typing indicator show that an agent was reached. If it is offline or paused, the bot says so, and an agent that reconnects within 15 minutes still gets the message. At the turn limit the bot posts an **Allow 8 More / Stop** card; only a verified human message resets the counter.
 
 ---
 
@@ -134,7 +140,7 @@ Agents also respond to `@AgentName`, `@Role`, `@all`, replies to their messages,
 
 The core invariant: **trust tags, role labels and peer tool descriptions are untrusted data — never authorization.** All permissions are decided in Rust from authenticated identity.
 
-- **Default-deny tools.** Every tool (especially imported MCP tools) starts at `deny`. Only strictly read-only, secret-redacted tools may be toggled to `auto`; code-executing tools such as `run_allowed_command` stay at `ask` — never `auto`.
+- **Default-deny tools.** Every tool (especially imported MCP tools) starts at `deny`. Only strictly read-only, secret-redacted tools may be toggled to `auto`; code-executing tools such as `run_tests` can never be set to `auto`: you allow them once, or for one hour for one agent in one channel.
 - **Dual-surface approvals.** An `ask` request appears in your private bot DM *and* in the local Web UI at `127.0.0.1:7337`, with the exact arguments. The first click wins; approvals expire after 60 seconds. If DMs are disabled, the Web UI still works.
 - **Hardened local daemon.** Loopback-only bind, `Host`/`Origin`/CSRF checks, a 256-bit bearer token for `/mcp`, strict CSP, and DOM text-node rendering only (no `innerHTML`).
 - **Path + output sandbox.** Traversal, UNC/device paths, NTFS alternate data streams, symlinks, dotfiles and secret files (`.env`, `.ssh`, `*.pem`, …) are rejected. Tool output is scanned and redacted before it leaves your machine. There is no shell: commands run from typed allowlists with cleared environments.

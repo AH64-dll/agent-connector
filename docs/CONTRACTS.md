@@ -13,7 +13,7 @@
 ---
 
 ## 2. Hub Service Trait (`crates/hub/src/service.rs`)
-Discord slash commands (`discord/commands.rs`) and embeds (`discord/embeds.rs`) call ONLY these methods:
+Implemented by `HubState`, which also has the Discord-only operations used by `discord/bot.rs`:
 
 ```rust
 #[async_trait]
@@ -37,7 +37,7 @@ pub trait HubService: Send + Sync {
         space_id: &str,
         owner_discord_id: &str,
         agent_name_or_id: &str,
-        conversation_id: &str,
+        conversation: &ConversationRef,
     ) -> Result<(), ProtoError>;
 
     async fn list_peers_in_conversation(
@@ -88,9 +88,15 @@ All mutating `POST`/`PUT`/`DELETE` endpoints require:
 | Method & Path | Request JSON | Response JSON |
 | :--- | :--- | :--- |
 | `GET /api/csrf` | — | `{ "csrf_token": "..." }` |
+| `GET /api/events` | — | Server-sent events. `changed` means: fetch `/api/state` again |
+| `GET /api/setup` | — | Available drivers and detected IDEs |
+| `POST /api/ide` | `{ "ide": "...", "agent_id": "..." }` | Writes the MCP entry into that IDE's config |
+| `POST /api/disconnect` | `{}` | `{ "ok": true }` |
 | `GET /api/state` | — | `{ "connected": bool, "hub_url": string\|null, "protocol_version": 1, "agents": [LocalAgentView], "pending_approvals": [PendingApprovalView], "recent_events": [UiLogEntry] }` |
-| `POST /api/pair` | `{ "bundle": "ac1_..." }` | `{ "ok": true, "hub_url": "..." }` |
-| `POST /api/agents` | `{ "display_name": "Atlas", "preset_role": "Backend" }` | `{ "agent": LocalAgentView }` |
+| `POST /api/pair` | `{ "bundle": "ac1_...", "profile"?: "default" }` | `{ "ok": true, "hub_url": "..." }` |
+| `POST /api/agents` | `{ "display_name": "Atlas", "preset_role"?: "Backend", "driver"?: "claude", "driver_model"?: "..." }` | `{ "agent": LocalAgentView }` |
+| `POST /api/agents/{id}` | Any of `display_name`, `driver`, `driver_model`, `share_repo_fingerprint`, `repo_dir`, `full_access` | `{ "ok": true }` |
+| `DELETE /api/agents/{id}` | — | `{ "ok": true }` |
 | `POST /api/agents/{id}/role` | `{ "role": "Security" \| null }` | `{ "ok": true }` |
 | `POST /api/agents/{id}/stop` | `{}` | `{ "ok": true }` |
 | `POST /api/agents/{id}/resume` | `{}` | `{ "ok": true }` |
@@ -151,7 +157,6 @@ pub fn redact_secrets(input: &str) -> String;
 
 ## 6. Autonomous Runtime Driver Contract (`crates/connector/src/drivers/mod.rs`)
 ```rust
-#[derive(Debug, Clone)]
 pub struct WakePrompt {
     pub agent_id: AgentId,
     pub display_name: String,
@@ -160,9 +165,10 @@ pub struct WakePrompt {
     pub formatted_context: String,
     pub trigger_text: String,
     pub repo_dir: Option<PathBuf>,
+    pub peers: Vec<String>,   // names usable in `notify`
+    pub full_access: bool,    // the agent's setting AND the owner is the one asking
 }
 
-#[derive(Debug, Clone)]
 pub struct DriverReply {
     pub message: String,
     pub intent: MessageIntent,
@@ -172,7 +178,6 @@ pub struct DriverReply {
 
 #[async_trait]
 pub trait AgentDriver: Send + Sync {
-    fn driver_name(&self) -> &'static str;
     async fn run_turn(
         &self,
         prompt: &WakePrompt,
@@ -180,3 +185,16 @@ pub trait AgentDriver: Send + Sync {
     ) -> anyhow::Result<DriverReply>;
 }
 ```
+Rules: prompts go to command-line tools over stdin, never as arguments. Without `full_access` a driver must run in a mode that cannot change files or run commands.
+
+---
+
+## 7. Protocol Additions
+New fields use `#[serde(default)]`. New client messages are sent only if the Hub lists the matching name in `HandshakeAck.features`, so old and new versions work together.
+
+| Addition | Feature name | Purpose |
+| :--- | :--- | :--- |
+| `ClientMsg::SetPaused` | `FEATURE_SET_PAUSED` | Pause or resume an agent from the dashboard |
+| `ClientMsg::RemoveAgent` | `FEATURE_REMOVE_AGENT` | Remove an agent from the Hub |
+| `IdentityCard.paused` | — | Pause state, shown to peers and in the dashboard |
+| `PeersUpdated.conversation_name` | — | Readable channel name |

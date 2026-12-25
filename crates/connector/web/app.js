@@ -1,533 +1,633 @@
 'use strict';
 
-/* Local dashboard controller.
- * Every node is created with document.createElement and filled with textContent.
- * No markup strings are ever interpreted by the browser. */
+/* Local dashboard. Nodes are only ever built with createElement and textContent, so names,
+ * arguments and messages that come from other people can never become markup. */
 
-let csrfToken = null;
-let csrfFailed = false;
-let refreshTimer = null;
+let csrfToken = '';
+let setup = { drivers: [], ides: [], tools: [], default_repo: null };
+let ready = false;
+let latest = null;
+const agentCards = new Map();
+const approvalCards = new Map();
+const ROLE_IDEAS = ['Backend', 'Frontend', 'Security', 'Design', 'Reviewer'];
 
-const TOOLS = ['read_repo_file', 'git_diff', 'get_repo_status', 'run_tests'];
-const POLICIES = ['deny', 'ask', 'auto'];
-const ROLES = ['Generalist', 'Backend', 'Frontend', 'Security', 'UX-UI', 'Custom'];
-const THEMES = [
-  { id: 'warm-dark', label: 'Warm Dark' },
-  { id: 'sepia-dim', label: 'Dim Sepia' },
-  { id: 'soft-paper', label: 'Soft Paper' }
-];
-let themeIndex = 0;
-const renderedKeys = new Map();
+const byId = (id) => document.getElementById(id);
 
-function bindThemeToggle() {
-  const btn = byId('theme-toggle');
-  if (!btn) {
-    return;
-  }
-  function applyTheme() {
-    const current = THEMES[themeIndex];
-    document.documentElement.setAttribute('data-theme', current.id);
-    btn.textContent = 'Theme: ' + current.label;
-  }
-  btn.addEventListener('click', function () {
-    themeIndex = (themeIndex + 1) % THEMES.length;
-    applyTheme();
-  });
-  applyTheme();
-}
-
-function byId(id) {
-  return document.getElementById(id);
-}
-
-function el(tag, className, text) {
+/* h('button', { class: 'btn', onclick: fn }, 'Save') */
+function h(tag, props, ...children) {
   const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
+  for (const [key, value] of Object.entries(props || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key.startsWith('on')) node.addEventListener(key.slice(2), value);
+    else if (key === 'class') node.className = value;
+    else if (key in node && !key.startsWith('aria')) node[key] = value;
+    else node.setAttribute(key, value === true ? '' : value);
   }
-  if (text !== undefined && text !== null) {
-    node.textContent = String(text);
-  }
+  node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== false));
   return node;
 }
 
-function clearNode(node) {
-  while (node.firstChild) {
-    node.removeChild(node.firstChild);
-  }
-}
+/* ---------------- Talking to the daemon ---------------- */
 
-function setMessage(id, message, kind) {
-  const node = byId(id);
-  if (!node) {
-    return;
-  }
-  node.textContent = message || '';
-  node.classList.remove('is-error', 'is-success', 'is-info');
-  if (kind && message) {
-    node.classList.add('is-' + kind);
-  }
-}
-
-function setCardMessage(node, message, kind) {
-  node.textContent = message || '';
-  node.className = 'card-status' + (kind ? ' is-' + kind : '');
-}
-
-function failCard(node, error) {
-  setCardMessage(node, 'Error: ' + error.message, 'error');
-}
-
-async function api(path, method, body) {
-  const options = { method: method, headers: { Accept: 'application/json' } };
+async function request(method, path, body) {
+  const options = { method, headers: { Accept: 'application/json' } };
   if (method !== 'GET') {
     options.headers['Content-Type'] = 'application/json';
-    options.headers['X-CSRF-Token'] = csrfToken || '';
-    options.body = JSON.stringify(body === undefined ? {} : body);
+    options.headers['X-CSRF-Token'] = csrfToken;
+    options.body = JSON.stringify(body || {});
   }
-  const response = await fetch(path, options);
-  const raw = await response.text();
-  let data = null;
-  if (raw) {
-    try {
-      data = JSON.parse(raw);
-    } catch (parseError) {
-      data = null;
-    }
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch (offline) {
+    throw new Error('The connector is not running.');
   }
+  const data = await response.json().catch(() => null);
   if (!response.ok) {
-    const message = (data && (data.error || data.message)) || 'Request failed (' + response.status + ')';
-    const error = new Error(message);
-    error.status = response.status;
-    throw error;
+    throw new Error((data && data.error) || 'That did not work (HTTP ' + response.status + ').');
   }
   return data;
 }
 
-function post(path, body) {
-  return api(path, 'POST', body === undefined ? {} : body);
-}
+const post = (path, body) => request('POST', path, body);
+const agentPath = (agent) => '/api/agents/' + encodeURIComponent(agent.agent_id);
 
-function scheduleRefresh() {
-  if (refreshTimer !== null) {
-    clearTimeout(refreshTimer);
-  }
-  refreshTimer = setTimeout(function () {
-    refreshTimer = null;
-    refreshState();
-  }, 250);
-}
-
-/* Render a list only when its underlying data actually changed. This keeps
- * in-progress form edits from being replaced by the 2-second poll. */
-function renderWhenChanged(containerId, key, build) {
-  if (renderedKeys.get(containerId) === key) {
-    return;
-  }
-  renderedKeys.set(containerId, key);
-  const container = byId(containerId);
-  if (!container) {
-    return;
-  }
-  clearNode(container);
-  build(container);
-}
-
-async function loadCsrf() {
+async function refresh() {
+  if (!ready) return; // Forms need the setup details first.
   try {
-    const data = await api('/api/csrf', 'GET');
-    csrfToken = data && typeof data.csrf_token === 'string' ? data.csrf_token : null;
-    if (!csrfToken) {
-      csrfFailed = true;
-      setMessage('global-status', 'Warning: the daemon returned an empty CSRF token; actions will be rejected.', 'error');
-    }
+    latest = await request('GET', '/api/state');
+    render();
   } catch (error) {
-    csrfFailed = true;
-    setMessage('global-status', 'Could not load CSRF token: ' + error.message, 'error');
+    showBanner(error.message);
   }
 }
 
-async function refreshState() {
+async function loadSetup() {
+  setup = await request('GET', '/api/setup');
+}
+
+/* The daemon pushes a note whenever something changed. The browser reconnects by itself, and
+ * a restarted daemon has new tokens, so everything is loaded again on every connect. */
+function listen() {
+  const source = new EventSource('/api/events');
+  source.addEventListener('open', async () => {
+    try {
+      csrfToken = (await request('GET', '/api/csrf')).csrf_token;
+      await loadSetup();
+      ready = true;
+      showBanner('');
+    } catch (error) {
+      showBanner(error.message);
+    }
+    refresh();
+  });
+  source.addEventListener('changed', refresh);
+  source.addEventListener('error', () => {
+    showBanner('The connector is not running. Start it with: agent-connector daemon');
+    byId('link').className = 'pill';
+    byId('link-text').textContent = 'Not running';
+    if (source.readyState === EventSource.CLOSED) setTimeout(listen, 3000);
+  });
+}
+
+function showBanner(text) {
+  byId('banner').textContent = text;
+  byId('banner').hidden = !text;
+  document.body.classList.toggle('is-stale', Boolean(text));
+}
+
+/* Runs an action from a button: blocks double clicks and shows the outcome next to it. */
+async function act(button, status, work, done) {
+  button.disabled = true;
+  status.className = 'note';
+  status.textContent = 'Working…';
   try {
-    const state = await api('/api/state', 'GET');
-    if (!state || typeof state !== 'object') {
-      return;
-    }
-    if (!csrfFailed) {
-      setMessage('global-status', '');
-    }
-    renderHeader(state);
-    renderAgents(Array.isArray(state.agents) ? state.agents : []);
-    renderApprovals(Array.isArray(state.pending_approvals) ? state.pending_approvals : []);
-    renderEvents(Array.isArray(state.recent_events) ? state.recent_events : []);
+    const text = await work();
+    status.className = 'note is-good';
+    status.textContent = typeof text === 'string' ? text : done || '';
+    await refresh();
+    return true;
   } catch (error) {
-    if (!csrfFailed) {
-      setMessage('global-status', 'State poll failed: ' + error.message, 'error');
-    }
+    status.className = 'note is-bad';
+    status.textContent = error.message;
+    return false;
+  } finally {
+    button.disabled = false;
   }
 }
 
-function renderHeader(state) {
-  const badge = byId('connection-badge');
-  const label = byId('connection-label');
-  const online = state.connected === true;
-  badge.classList.toggle('badge-online', online);
-  badge.classList.toggle('badge-offline', !online);
-  label.textContent = online ? 'Connected' : 'Disconnected';
-  byId('hub-url').textContent = state.hub_url || '—';
-  byId('protocol-version').textContent =
-    state.protocol_version === null || state.protocol_version === undefined
-      ? '—'
-      : 'v' + state.protocol_version;
+const note = () => h('p', { class: 'note', role: 'status' });
+
+/* ---------------- Page ---------------- */
+
+function render() {
+  const s = latest;
+  renderLink(s);
+  renderApprovals(s.pending_approvals);
+  renderGuide(s);
+  renderAgents(s);
+  renderEvents(s.recent_events);
+  renderConnection(s);
+  const waiting = s.pending_approvals.length;
+  document.title = (waiting ? '(' + waiting + ') Approval needed · ' : '') + 'Agent Connector';
 }
 
-/* ---------------- Agents ---------------- */
-
-function renderAgents(agents) {
-  const key = JSON.stringify(agents.map(function (agent) {
-    const tools = Array.isArray(agent.shared_tools) ? agent.shared_tools : [];
-    return [agent.agent_id, agent.display_name, agent.role, agent.paused, agent.driver || 'mcp',
-      tools.map(function (tool) { return [tool.name, tool.policy]; })];
-  }));
-  renderWhenChanged('agent-list', key, function (list) {
-    if (agents.length === 0) {
-      list.appendChild(el('p', 'empty', 'No local agents yet. Add one above to get started.'));
-      return;
-    }
-    agents.forEach(function (agent) {
-      list.appendChild(buildAgentCard(agent));
-    });
-  });
-}
-
-function buildAgentCard(agent) {
-  const card = el('article', 'agent-card' + (agent.paused ? ' is-paused' : ''));
-
-  const top = el('div', 'agent-top');
-  const identity = el('div');
-  identity.appendChild(el('h3', 'agent-name', agent.display_name || 'Unnamed agent'));
-  identity.appendChild(el('span', 'agent-id', agent.agent_id || ''));
-  top.appendChild(identity);
-
-  const chips = el('div', 'chips');
-  chips.appendChild(el('span', 'chip ' + (agent.paused ? 'chip-paused' : 'chip-active'),
-    agent.paused ? 'Paused' : 'Active'));
-  if (agent.role) {
-    chips.appendChild(el('span', 'chip chip-role', agent.role));
-  }
-  chips.appendChild(el('span', 'chip', agent.driver ? 'CLI: ' + agent.driver : 'MCP'));
-  top.appendChild(chips);
-  card.appendChild(top);
-
-  const status = el('p', 'card-status');
-  const agentId = String(agent.agent_id || '');
-  const endpoint = '/api/agents/' + encodeURIComponent(agentId);
-
-  const actions = el('div', 'agent-actions');
-  actions.appendChild(el('span', 'role-label', 'Role'));
-
-  const roleSelect = el('select', 'input select small');
-  ROLES.forEach(function (role) {
-    const option = el('option', null, role);
-    option.value = role;
-    roleSelect.appendChild(option);
-  });
-  const currentRole = agent.role || 'Generalist';
-  const knownRole = ROLES.indexOf(currentRole) !== -1;
-  roleSelect.value = knownRole ? currentRole : 'Custom';
-  actions.appendChild(roleSelect);
-
-  const customWrap = el('span', 'custom-role-wrap');
-  const customInput = el('input', 'input small');
-  customInput.type = 'text';
-  customInput.placeholder = 'Custom role';
-  customInput.value = knownRole ? '' : currentRole;
-  customWrap.hidden = roleSelect.value !== 'Custom';
-  customWrap.appendChild(customInput);
-  actions.appendChild(customWrap);
-
-  async function applyRole(role) {
-    if (!role) {
-      setCardMessage(status, 'Enter a custom role first.', 'error');
-      return;
-    }
-    try {
-      const result = await post(endpoint + '/role', { role: role });
-      setCardMessage(status, result && result.already_resolved ? 'Role already set.' : 'Role updated.', 'success');
-      scheduleRefresh();
-    } catch (error) {
-      failCard(status, error);
-    }
-  }
-
-  roleSelect.addEventListener('change', function () {
-    customWrap.hidden = roleSelect.value !== 'Custom';
-    if (roleSelect.value !== 'Custom') {
-      applyRole(roleSelect.value);
-    }
-  });
-
-  const setRoleButton = el('button', 'btn btn-ghost btn-tiny', 'Set');
-  setRoleButton.type = 'button';
-  setRoleButton.addEventListener('click', function () {
-    applyRole(roleSelect.value === 'Custom' ? customInput.value.trim() : roleSelect.value);
-  });
-  actions.appendChild(setRoleButton);
-
-  const pauseButton = el('button',
-    'btn btn-small ' + (agent.paused ? 'btn-ghost' : 'btn-warn'),
-    agent.paused ? 'Resume' : 'Pause');
-  pauseButton.type = 'button';
-  pauseButton.addEventListener('click', async function () {
-    pauseButton.disabled = true;
-    const verb = agent.paused ? '/resume' : '/stop';
-    try {
-      await post(endpoint + verb, {});
-      setCardMessage(status, agent.paused ? 'Agent resumed.' : 'Agent paused.', 'success');
-      scheduleRefresh();
-    } catch (error) {
-      failCard(status, error);
-      pauseButton.disabled = false;
-    }
-  });
-  actions.appendChild(pauseButton);
-  card.appendChild(actions);
-
-  const toolsBox = el('div', 'tools-box');
-  toolsBox.appendChild(el('span', 'tools-label', 'Tool permissions'));
-  const policyByTool = {};
-  (Array.isArray(agent.shared_tools) ? agent.shared_tools : []).forEach(function (tool) {
-    policyByTool[tool.name] = tool.policy;
-  });
-
-  TOOLS.forEach(function (toolName) {
-    const row = el('div', 'tool-row');
-    row.appendChild(el('span', 'tool-name', toolName));
-    const group = el('div', 'segmented');
-    POLICIES.forEach(function (policy) {
-      const button = el('button',
-        'seg-btn policy-' + policy + (policyByTool[toolName] === policy ? ' active' : ''),
-        policy.toUpperCase());
-      button.type = 'button';
-      button.addEventListener('click', async function () {
-        button.disabled = true;
-        try {
-          await post('/api/tools/policy', {
-            agent_id: agentId,
-            tool_name: toolName,
-            policy: policy
-          });
-          setCardMessage(status, toolName + ' set to ' + policy + '.', 'success');
-          scheduleRefresh();
-        } catch (error) {
-          failCard(status, error);
-          button.disabled = false;
-        }
-      });
-      group.appendChild(button);
-    });
-    row.appendChild(group);
-    toolsBox.appendChild(row);
-  });
-  card.appendChild(toolsBox);
-  card.appendChild(status);
-  return card;
+function renderLink(s) {
+  const text = {
+    connected: 'Connected to Discord',
+    connecting: 'Connecting…',
+    retrying: 'Reconnecting…',
+    needs_pairing: 'Pair again',
+    not_paired: 'Not paired yet'
+  }[s.status];
+  byId('link').className = 'pill is-' + s.status;
+  byId('link').title = s.status_detail || '';
+  byId('link-text').textContent = text || s.status;
 }
 
 /* ---------------- Approvals ---------------- */
 
 function renderApprovals(approvals) {
-  const key = JSON.stringify(approvals.map(function (approval) {
-    return [approval.approval_id, approval.requester_label, approval.tool_name,
-      approval.args, approval.expires_in_ms, approval.target_agent_id];
-  }));
-  renderWhenChanged('approval-list', key, function (list) {
-    byId('approval-count').textContent = String(approvals.length);
-    byId('approval-empty').hidden = approvals.length > 0;
-    approvals.forEach(function (approval) {
-      list.appendChild(buildApprovalCard(approval));
-    });
-  });
+  const box = byId('approvals');
+  const ids = new Set(approvals.map((a) => a.approval_id));
+  for (const [id, card] of approvalCards) {
+    if (!ids.has(id)) {
+      card.node.remove();
+      approvalCards.delete(id);
+    }
+  }
+  for (const approval of approvals) {
+    if (!approvalCards.has(approval.approval_id)) {
+      const card = approvalCard(approval);
+      approvalCards.set(approval.approval_id, card);
+      box.append(card.node);
+    }
+  }
+  box.hidden = approvals.length === 0;
+  tickApprovals();
 }
 
-function buildApprovalCard(approval) {
-  const card = el('article', 'approval-card');
+function approvalCard(approval) {
+  const tool = setup.tools.find((t) => t.name === approval.tool_name);
+  const target = latest.agents.find((a) => a.agent_id === approval.target_agent_id);
+  const status = note();
+  const clock = h('span', { class: 'clock' });
+  const path = '/api/approvals/' + encodeURIComponent(approval.approval_id);
+  const button = (decision, label, kind) =>
+    h('button', {
+      type: 'button',
+      class: 'btn ' + kind,
+      onclick: (event) => act(event.currentTarget, status, () => post(path, { decision }), 'Sent.')
+    }, label);
+  const hasArgs = approval.args && Object.keys(approval.args).length > 0;
+  return {
+    expires: approval.expires_at_ms,
+    clock,
+    node: h('article', { class: 'card approval' },
+      h('div', { class: 'approval-head' },
+        h('h2', null, approval.requester_label + ' asks to use ' + (target ? target.display_name : 'your agent')),
+        clock),
+      h('p', null,
+        h('strong', null, tool ? tool.label : approval.tool_name),
+        approval.conversation ? ', asked in ' + approval.conversation : ''),
+      hasArgs && h('pre', { tabIndex: 0 }, JSON.stringify(approval.args, null, 2)),
+      h('p', { class: 'hint' }, 'If you allow it, ' + approval.requester_label + ' receives the output. Known secrets are removed first.'),
+      h('div', { class: 'buttons' },
+        button('allow_once', 'Allow once', 'btn-primary'),
+        button('allow_in_conversation', 'Allow here for 1 hour', ''),
+        button('deny', 'Deny', 'btn-danger')),
+      status)
+  };
+}
 
-  const head = el('div', 'approval-head');
-  head.appendChild(el('strong', null, 'Tool approval requested'));
-  head.appendChild(el('span', 'chip chip-role', approval.tool_name || 'unknown tool'));
-  card.appendChild(head);
-
-  const meta = el('div', 'approval-meta');
-  function metaItem(label, value) {
-    const wrap = el('div');
-    wrap.appendChild(el('span', null, label));
-    wrap.appendChild(el('span', null, value));
-    return wrap;
+function tickApprovals() {
+  for (const { expires, clock } of approvalCards.values()) {
+    clock.textContent = Math.max(0, Math.ceil((expires - Date.now()) / 1000)) + 's left';
   }
-  meta.appendChild(metaItem('Requester', approval.requester_label || '—'));
-  meta.appendChild(metaItem('Target agent', approval.target_agent_id || '—'));
-  const seconds = Math.max(0, Math.round((approval.expires_in_ms || 0) / 1000));
-  meta.appendChild(metaItem('Expires in', seconds + 's'));
-  card.appendChild(meta);
+}
 
-  let prettyArgs = '';
-  try {
-    prettyArgs = JSON.stringify(approval.args === undefined ? null : approval.args, null, 2);
-  } catch (stringifyError) {
-    prettyArgs = String(approval.args);
-  }
-  card.appendChild(el('pre', 'args-block', prettyArgs));
-  card.appendChild(el('p', 'warning', 'Full output will be sent to ' + (approval.requester_label || 'the requester')));
+/* ---------------- First run ---------------- */
 
-  const status = el('p', 'card-status');
-  const actions = el('div', 'approval-actions');
-  const endpoint = '/api/approvals/' + encodeURIComponent(String(approval.approval_id || ''));
-  const decisions = [
-    ['allow_once', 'Allow Once', 'btn-primary'],
-    ['allow_in_conversation', 'Allow in Conversation', 'btn-ghost'],
-    ['deny', 'Deny', 'btn-danger']
+const usesIde = (agent) => !agent.driver;
+const ideFor = (agent) =>
+  setup.ides.find((i) => (i.agent || '').toLowerCase() === agent.display_name.toLowerCase());
+
+function renderGuide(s) {
+  const paired = s.status !== 'not_paired' && s.status !== 'needs_pairing';
+  const first = s.agents[0];
+  const steps = [
+    { key: 'pair', title: 'Connect to Discord', done: paired, body: pairStep },
+    { key: 'agent', title: 'Add your agent', done: s.agents.length > 0, body: () => agentForm(null, closeAddForm) }
   ];
-
-  decisions.forEach(function (decision) {
-    const button = el('button', 'btn btn-small ' + decision[2], decision[1]);
-    button.type = 'button';
-    button.addEventListener('click', async function () {
-      button.disabled = true;
-      setCardMessage(status, 'Sending decision…', 'info');
-      try {
-        const result = await post(endpoint, { decision: decision[0] });
-        setCardMessage(status,
-          result && result.already_resolved ? 'Already resolved by another action.' : 'Decision sent.',
-          'success');
-        scheduleRefresh();
-      } catch (error) {
-        failCard(status, error);
-        button.disabled = false;
-      }
-    });
-    actions.appendChild(button);
+  if (first && s.agents.every(usesIde)) {
+    steps.push({ key: 'ide', title: 'Connect your IDE', done: s.agents.some(ideFor), optional: true, body: () => ideList(first) });
+  }
+  steps.push({
+    key: 'join',
+    title: 'Bring it into a channel',
+    done: s.agents.some((a) => a.conversations.length > 0),
+    body: () => joinStep(first)
   });
-  card.appendChild(actions);
-  card.appendChild(status);
-  return card;
+
+  // An IDE set up by hand is not detected, so being in a channel is enough.
+  const finished = steps.every((step) => step.done || step.optional);
+  // A channel list is only known while connected, so do not reopen the guide during an outage.
+  const show = !finished && (s.connected || !paired || s.agents.length === 0);
+  byId('guide').hidden = !show;
+  if (!show) return;
+
+  byId('guide-title').textContent = s.status === 'needs_pairing' ? 'Connect again' : 'Get started';
+  const current = steps.findIndex((step) => !step.done);
+  const key = JSON.stringify([s.status === 'needs_pairing', first && first.display_name, steps.map((x) => [x.key, x.done])]);
+  const list = byId('steps');
+  // Rebuilding would throw away what is being typed, so only do it when the steps change.
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  list.replaceChildren(...steps.map((step, index) => {
+    const open = index === current || (steps[current].optional && index === current + 1);
+    return h('li', { class: step.done ? 'is-done' : open ? 'is-open' : 'is-later' },
+      h('h3', null, step.title, step.done && h('span', { class: 'visually-hidden' }, ' (done)')),
+      open && step.body());
+  }));
 }
 
-/* ---------------- Events ---------------- */
+function pairStep() {
+  const status = note();
+  const input = h('input', {
+    id: 'pair-code', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'ac1_…', required: true
+  });
+  const button = h('button', { type: 'submit', class: 'btn btn-primary' }, 'Connect');
+  const detail = latest.status === 'needs_pairing' ? latest.status_detail : null;
+  return h('form', {
+    onsubmit: (event) => {
+      event.preventDefault();
+      act(button, status, () => post('/api/pair', { bundle: input.value.trim() }), 'Connected.');
+    }
+  },
+    detail && h('p', { class: 'note is-bad' }, detail),
+    h('p', null, 'In your Discord server, type ', copyable('/agent connect'), ' and paste the code you get here.'),
+    h('label', { htmlFor: 'pair-code' }, 'Pairing code'),
+    h('div', { class: 'inline' }, input, button),
+    status);
+}
+
+function joinStep(agent) {
+  const name = agent ? agent.display_name : 'your agent';
+  const ide = agent && usesIde(agent) && ideFor(agent);
+  return h('div', null,
+    ide && h('p', null, 'Restart ' + ide.name + ' once, so that it loads the connection.'),
+    h('p', null, 'In the Discord channel where it should help, type ',
+      copyable('/agent join' + (agent ? ' ' + name : '')), '.'),
+    h('p', { class: 'hint' }, 'After that, anyone there can talk to it by writing @' + name + '.'));
+}
+
+function copyable(text) {
+  const button = h('button', {
+    type: 'button', class: 'copy', title: 'Copy',
+    onclick: async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        button.classList.add('is-copied');
+        setTimeout(() => button.classList.remove('is-copied'), 1200);
+      } catch (denied) { /* The text can still be selected by hand. */ }
+    }
+  }, text);
+  return button;
+}
+
+/* ---------------- Agents ---------------- */
+
+function renderAgents(s) {
+  const section = byId('agents-section');
+  section.hidden = s.agents.length === 0;
+  if (section.hidden) closeAddForm();
+  const ids = new Set(s.agents.map((a) => a.agent_id));
+  for (const [id, card] of agentCards) {
+    if (!ids.has(id)) {
+      card.node.remove();
+      agentCards.delete(id);
+    }
+  }
+  s.agents.forEach((agent, index) => {
+    let card = agentCards.get(agent.agent_id);
+    if (!card) {
+      card = agentCard(agent);
+      agentCards.set(agent.agent_id, card);
+    }
+    card.update(agent);
+    const list = byId('agents');
+    if (list.children[index] !== card.node) list.insertBefore(card.node, list.children[index] || null);
+  });
+}
+
+function agentStatus(agent) {
+  if (agent.paused) return ['paused', 'Paused'];
+  if (!latest.connected) return ['offline', 'Offline'];
+  if (agent.working) return ['working', 'Answering…'];
+  return ['online', 'Ready'];
+}
+
+function agentSummary(agent) {
+  const driver = setup.drivers.find((d) => d.id === agent.driver);
+  const how = agent.driver ? 'Answers with ' + (driver ? driver.label : agent.driver) : 'Answers from your IDE';
+  const count = agent.conversations.length;
+  const where = agent.conversations.map((c) => c.name).filter(Boolean);
+  const places = where.length < count ? count + (count === 1 ? ' channel' : ' channels') : count > 2 ? where.slice(0, 2).join(', ') + ' and ' + (where.length - 2) + ' more' : where.join(' and ');
+  if (places) return how + ' in ' + places;
+  return latest.connected ? how + '. Not in a channel yet' : how;
+}
+
+/* The card stays in place while it is updated, so an open form keeps its focus and contents. */
+function agentCard(initial) {
+  let agent = initial;
+  const state = h('span', { class: 'state' });
+  const name = h('h3');
+  const role = h('span', { class: 'role' });
+  const summary = h('p', { class: 'hint' });
+  const status = note();
+  const pause = h('button', {
+    type: 'button', class: 'btn btn-small',
+    onclick: () => act(pause, status, () => post(agentPath(agent) + (agent.paused ? '/resume' : '/stop')), '')
+  });
+  const body = h('div', { class: 'agent-body' });
+  let shownKey = '';
+  const settingsKey = () => JSON.stringify([
+    agent.display_name, agent.role, agent.role_locked, agent.driver, agent.driver_model, agent.full_access,
+    agent.repo_dir, agent.share_repo_fingerprint, agent.shared_tools, setup.ides, setup.drivers.length
+  ]);
+  const fill = () => {
+    if (!details.open || shownKey === settingsKey()) return;
+    if (body.querySelector('form.is-dirty')) return;
+    shownKey = settingsKey();
+    body.replaceChildren(...agentSettings(agent, () => {
+      details.open = false;
+      status.className = 'note is-good';
+      status.textContent = 'Saved.';
+      setTimeout(() => { if (status.textContent === 'Saved.') status.textContent = ''; }, 4000);
+    }));
+  };
+  const details = h('details', { ontoggle: fill }, h('summary', null, 'Settings'), body);
+  const node = h('article', { class: 'card agent' },
+    h('div', { class: 'agent-head' },
+      h('div', { class: 'agent-title' }, name, role, state),
+      pause),
+    summary, status, details);
+  return {
+    node,
+    update(next) {
+      agent = next;
+      const [kind, label] = agentStatus(agent);
+      state.className = 'state is-' + kind;
+      state.textContent = label;
+      name.textContent = agent.display_name;
+      role.textContent = agent.role || '';
+      role.hidden = !agent.role;
+      summary.textContent = agentSummary(agent);
+      pause.textContent = agent.paused ? 'Resume' : 'Pause';
+      fill();
+    }
+  };
+}
+
+function agentSettings(agent, onSaved) {
+  return [
+    agentForm(agent, onSaved),
+    usesIde(agent) && h('section', null, h('h4', null, 'Your IDE'), ideList(agent)),
+    toolSettings(agent),
+    removeAgent(agent)
+  ].filter(Boolean);
+}
+
+/* One form for adding (agent = null) and editing. */
+function agentForm(agent, onSaved) {
+  const uid = agent ? agent.agent_id : 'new';
+  const status = note();
+  const field = (id, label, input, hint) => {
+    input.id = id + '-' + uid;
+    return h('div', { class: 'field' }, h('label', { htmlFor: input.id }, label), input, hint && h('p', { class: 'hint' }, hint));
+  };
+  const text = (value, placeholder) =>
+    h('input', { type: 'text', autocomplete: 'off', value: value || '', placeholder: placeholder || '' });
+
+  const name = text(agent && agent.display_name, 'Atlas');
+  name.required = true;
+  name.maxLength = 64;
+  const role = text(agent && agent.role, 'For example Backend');
+  role.setAttribute('list', 'role-ideas');
+  role.disabled = Boolean(agent && agent.role_locked);
+  const driver = h('select', null,
+    h('option', { value: '' }, 'From my IDE, while it is open'),
+    h('optgroup', { label: 'By itself, whenever it is mentioned' },
+      setup.drivers.map((d) => h('option', {
+        value: d.id, disabled: !d.available && !(agent && agent.driver === d.id)
+      }, d.label + (d.available ? '' : d.id === 'openai' ? ' (OPENAI_API_KEY not set)' : ' (not installed)')))));
+  driver.value = (agent && agent.driver) || '';
+  const model = text(agent && agent.driver_model);
+  const access = h('select', null,
+    h('option', { value: 'read' }, 'Read files only'),
+    h('option', { value: 'full' }, 'Change files and run commands when I ask'));
+  access.value = agent && agent.full_access ? 'full' : 'read';
+  const repo = text(agent ? agent.repo_dir : setup.default_repo, 'Full path of a folder');
+  const share = h('input', { type: 'checkbox', checked: Boolean(agent && agent.share_repo_fingerprint), id: 'share-' + uid });
+
+  const modelField = field('model', 'Model', model);
+  const accessField = field('access', 'What it may do in your project', access,
+    'Full access only applies to messages from you. Everyone else always gets read-only answers.');
+  const sync = () => {
+    const info = setup.drivers.find((d) => d.id === driver.value);
+    modelField.hidden = !info;
+    accessField.hidden = !info || !info.uses_files;
+    if (info) {
+      model.required = info.needs_model;
+      model.placeholder = info.model_hint + (info.needs_model ? '' : ' (empty: its default)');
+    } else {
+      model.required = false;
+    }
+  };
+  driver.addEventListener('change', sync);
+  sync();
+
+  const save = h('button', { type: 'submit', class: 'btn btn-primary' }, agent ? 'Save' : 'Add agent');
+  const more = [
+    field('role', 'Role', role, agent && agent.role_locked
+      ? 'A server admin has set this role.' : 'Optional. Others can also mention it by its role.'),
+    field('repo', 'Project folder', repo),
+    h('label', { class: 'check' }, share, 'Show other agents which repository and branch it works on')
+  ];
+  const form = h('form', {
+    class: 'agent-form',
+    oninput: () => form.classList.add('is-dirty'),
+    onsubmit: async (event) => {
+      event.preventDefault();
+      const values = {
+        display_name: name.value.trim(),
+        driver: driver.value,
+        driver_model: model.value.trim(),
+        full_access: access.value === 'full',
+        repo_dir: repo.value.trim(),
+        share_repo_fingerprint: share.checked
+      };
+      const saved = await act(save, status, async () => {
+        if (!agent) {
+          await post('/api/agents', { ...values, preset_role: role.value.trim() });
+        } else {
+          await post(agentPath(agent), values);
+          if (role.value.trim() !== (agent.role || '')) {
+            await post(agentPath(agent) + '/role', { role: role.value.trim() });
+          }
+        }
+        form.classList.remove('is-dirty');
+      }, 'Saved.');
+      if (saved && onSaved) onSaved();
+    }
+  },
+    h('div', { class: 'grid' },
+      field('name', 'Name', name, agent ? null : 'People talk to it by writing @ and this name.'),
+      field('driver', 'How it answers', driver),
+      modelField, accessField),
+    agent ? h('div', { class: 'grid' }, more) : h('details', { class: 'more' }, h('summary', null, 'More options'), h('div', { class: 'grid' }, more)),
+    h('div', { class: 'buttons' }, save), status);
+  return form;
+}
+
+function closeAddForm() {
+  byId('add-form').hidden = true;
+  byId('add-form').replaceChildren();
+  byId('add-agent').hidden = false;
+}
+
+function toolSettings(agent) {
+  const status = note();
+  const choices = [['deny', 'Never'], ['ask', 'Ask me'], ['auto', 'Always']];
+  const rows = setup.tools.map((tool) => {
+    const shared = agent.shared_tools.find((t) => t.name === tool.name);
+    const select = h('select', {
+      id: 'tool-' + tool.name + '-' + agent.agent_id,
+      onchange: async () => {
+        const before = shared ? shared.policy : 'deny';
+        const saved = await act(select, status, () => post('/api/tools/policy', {
+          agent_id: agent.agent_id, tool_name: tool.name, policy: select.value
+        }), 'Saved.');
+        if (!saved) select.value = before;
+      }
+    }, choices
+      .filter(([value]) => !(value === 'auto' && tool.always_asks))
+      .map(([value, label]) => h('option', { value }, label)));
+    select.value = shared ? shared.policy : 'deny';
+    return h('div', { class: 'tool' }, h('label', { htmlFor: select.id }, tool.label), select);
+  });
+  return h('section', null,
+    h('h4', null, 'What other agents may do through it'),
+    h('div', { class: 'tools' }, rows), status);
+}
+
+function ideList(agent) {
+  const status = note();
+  const command = setup.binary + ' mcp --agent "' + agent.display_name + '"';
+  const manual = h('details', { class: 'more' },
+    h('summary', null, setup.ides.length ? 'Another IDE' : 'Set it up by hand'),
+    h('p', null, 'Add an MCP server that runs this command:'), copyable(command));
+  if (setup.ides.length === 0) {
+    return h('div', null, h('p', { class: 'hint' }, 'No supported IDE was found on this computer.'), manual);
+  }
+  const rows = setup.ides.map((ide) => {
+    const mine = (ide.agent || '').toLowerCase() === agent.display_name.toLowerCase();
+    const button = h('button', {
+      type: 'button', class: 'btn btn-small', disabled: mine,
+      onclick: () => act(button, status, async () => {
+        await post('/api/ide', { ide: ide.name, agent_id: agent.agent_id });
+        await loadSetup();
+        return 'Done. Restart ' + ide.name + ' once to load it.';
+      })
+    }, mine ? 'Connected' : ide.agent ? 'Switch to ' + agent.display_name : 'Connect');
+    return h('div', { class: 'tool' },
+      h('span', null, ide.name, !mine && ide.agent && h('span', { class: 'hint' }, ' uses ' + ide.agent)), button);
+  });
+  return h('div', null, h('div', { class: 'tools' }, rows), status, manual);
+}
+
+function removeAgent(agent) {
+  const status = note();
+  const box = h('div', { class: 'buttons' });
+  const ask = h('button', {
+    type: 'button', class: 'btn btn-small btn-quiet',
+    onclick: () => {
+      const yes = h('button', {
+        type: 'button', class: 'btn btn-small btn-danger',
+        onclick: () => act(yes, status, () => request('DELETE', agentPath(agent)), 'Removed.')
+      }, 'Remove ' + agent.display_name);
+      const no = h('button', {
+        type: 'button', class: 'btn btn-small', onclick: () => { box.replaceChildren(ask); ask.focus(); }
+      }, 'Keep it');
+      box.replaceChildren(h('span', null, 'It also leaves all its channels.'), yes, no);
+      no.focus();
+    }
+  }, 'Remove this agent');
+  box.append(ask);
+  return h('section', null, box, status);
+}
+
+/* ---------------- Activity and connection ---------------- */
 
 function renderEvents(events) {
-  const key = JSON.stringify(events.map(function (entry) {
-    return [entry.timestamp, entry.level, entry.message];
-  }));
-  renderWhenChanged('event-list', key, function (list) {
-    const recent = events.slice().reverse().slice(0, 60);
-    if (recent.length === 0) {
-      list.appendChild(el('p', 'empty', 'No events recorded yet.'));
-      return;
-    }
-    recent.forEach(function (entry) {
-      const row = el('div', 'event-row');
-      row.appendChild(el('time', 'event-time', formatTimestamp(entry.timestamp)));
-      const levelText = String(entry.level || 'info').toLowerCase();
-      const levelClass = levelText.replace(/[^a-z0-9]+/g, '-');
-      row.appendChild(el('span', 'level level-' + levelClass, levelText));
-      row.appendChild(el('span', 'event-msg', entry.message || ''));
-      list.appendChild(row);
-    });
-  });
+  const list = byId('events');
+  const recent = events.slice(-50).reverse();
+  const key = recent.length ? recent[0].timestamp + recent.length : '';
+  if (list.dataset.key === key) return;
+  list.dataset.key = key;
+  list.replaceChildren(...(recent.length ? recent.map((entry) =>
+    h('li', { class: 'is-' + entry.level },
+      h('time', { dateTime: entry.timestamp }, new Date(entry.timestamp).toLocaleTimeString()),
+      h('span', null, entry.message)))
+    : [h('li', null, 'Nothing has happened yet.')]));
 }
 
-function formatTimestamp(value) {
-  if (!value) {
-    return '—';
-  }
-  const date = new Date(value);
-  if (!isNaN(date.getTime())) {
-    return date.toLocaleTimeString();
-  }
-  return String(value);
+function renderConnection(s) {
+  const box = byId('connection');
+  box.hidden = s.status === 'not_paired' || s.status === 'needs_pairing';
+  const body = byId('connection-body');
+  const key = JSON.stringify([s.status, s.status_detail, s.hub_url]);
+  if (box.hidden || body.dataset.key === key) return;
+  body.dataset.key = key;
+  const status = note();
+  const leave = h('button', {
+    type: 'button', class: 'btn btn-small',
+    onclick: () => act(leave, status, () => post('/api/disconnect'), '')
+  }, 'Disconnect');
+  body.replaceChildren(
+    h('p', null, 'Hub: ', h('code', null, s.hub_url || 'none')),
+    s.status_detail && h('p', { class: 'note is-bad' }, s.status_detail),
+    h('p', { class: 'hint' }, 'After disconnecting you need a new pairing code. Your agents and their settings stay.'),
+    h('div', { class: 'buttons' }, leave), status);
 }
 
-/* ---------------- Forms ---------------- */
+/* ---------------- Theme ---------------- */
 
-function bindForms() {
-  const pairForm = byId('pair-form');
-  pairForm.addEventListener('submit', async function (event) {
-    event.preventDefault();
-    const bundle = byId('bundle-input').value.trim();
-    if (!bundle) {
-      setMessage('pair-status', 'Enter a pairing bundle starting with ac1_.', 'error');
-      return;
-    }
-    const button = pairForm.querySelector('button[type="submit"]');
-    button.disabled = true;
-    setMessage('pair-status', 'Connecting to Hub…', 'info');
-    try {
-      const result = await post('/api/pair', { bundle: bundle });
-      setMessage('pair-status', 'Connected to ' + (result && result.hub_url ? result.hub_url : 'Hub') + '.', 'success');
-      scheduleRefresh();
-    } catch (error) {
-      setMessage('pair-status', error.message, 'error');
-    } finally {
-      button.disabled = false;
-    }
+function bindTheme() {
+  const select = byId('theme');
+  const system = window.matchMedia('(prefers-color-scheme: light)');
+  const saved = document.cookie.match(/(?:^|; )ac_theme=([a-z-]+)/);
+  if (saved && [...select.options].some((o) => o.value === saved[1])) select.value = saved[1];
+  const apply = () => {
+    const theme = select.value === 'auto' ? (system.matches ? 'soft-paper' : 'warm-dark') : select.value;
+    document.documentElement.dataset.theme = theme;
+  };
+  select.addEventListener('change', () => {
+    document.cookie = 'ac_theme=' + select.value + '; max-age=31536000; path=/; samesite=strict';
+    apply();
   });
-
-  const agentForm = byId('agent-form');
-  const roleSelect = byId('preset-role');
-  const customField = byId('custom-role-field');
-  roleSelect.addEventListener('change', function () {
-    customField.hidden = roleSelect.value !== 'Custom';
-  });
-
-  agentForm.addEventListener('submit', async function (event) {
-    event.preventDefault();
-    const displayName = byId('display-name').value.trim();
-    if (!displayName) {
-      setMessage('agent-form-status', 'Enter a display name.', 'error');
-      return;
-    }
-    let role = roleSelect.value;
-    if (role === 'Custom') {
-      role = byId('custom-role').value.trim();
-      if (!role) {
-        setMessage('agent-form-status', 'Enter a custom role or choose a preset.', 'error');
-        return;
-      }
-    }
-    const driverSelect = byId('agent-driver');
-    const selectedDriver = driverSelect ? driverSelect.value : 'mcp';
-    const button = agentForm.querySelector('button[type="submit"]');
-    button.disabled = true;
-    setMessage('agent-form-status', 'Creating agent…', 'info');
-    try {
-      const payload = {
-        display_name: displayName,
-        preset_role: role,
-        driver: selectedDriver === 'mcp' ? null : selectedDriver,
-        driver_model: selectedDriver === 'opencode' ? 'opencode/hy4-flash-free' : null,
-        share_repo_fingerprint: true
-      };
-      const result = await post('/api/agents', payload);
-      const name = result && result.agent ? result.agent.display_name : displayName;
-      setMessage('agent-form-status', 'Agent “' + name + '” created.', 'success');
-      agentForm.reset();
-      customField.hidden = true;
-      scheduleRefresh();
-    } catch (error) {
-      setMessage('agent-form-status', error.message, 'error');
-    } finally {
-      button.disabled = false;
-    }
-  });
+  system.addEventListener('change', apply);
+  apply();
 }
 
-async function init() {
-  bindThemeToggle();
-  bindForms();
-  await loadCsrf();
-  await refreshState();
-  setInterval(refreshState, 2000);
-}
-
-init();
+bindTheme();
+document.body.append(h('datalist', { id: 'role-ideas' }, ROLE_IDEAS.map((value) => h('option', { value }))));
+byId('add-agent').addEventListener('click', () => {
+  byId('add-agent').hidden = true;
+  byId('add-form').replaceChildren(h('h3', null, 'Add an agent'), agentForm(null, closeAddForm),
+    h('button', { type: 'button', class: 'btn btn-small btn-quiet', onclick: () => { closeAddForm(); byId('add-agent').focus(); } }, 'Cancel'));
+  byId('add-form').hidden = false;
+  byId('add-form').querySelector('input').focus();
+});
+setInterval(tickApprovals, 1000);
+listen();

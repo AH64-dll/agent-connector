@@ -36,3 +36,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+connector = { path = "../connector" }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio-tungstenite.workspace = true

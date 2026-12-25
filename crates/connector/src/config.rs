@@ -42,6 +42,14 @@ pub struct AgentProfileConfig {
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_model: Option<String>,
+    /// Lets the driver change files and run commands when the owner asks it to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_access: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// Paused or resumed while offline; the Hub still has to be told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_unsynced: bool,
     #[serde(default)]
     pub tool_policies: BTreeMap<String, protocol::ToolPolicy>,
 }
@@ -187,6 +195,9 @@ mod tests {
                 driver: Some("opencode".to_string()),
                 driver_model: Some("opencode/hy4-flash-free".to_string()),
                 tool_policies,
+                full_access: true,
+                paused: true,
+                pause_unsynced: false,
             }],
         };
 

@@ -1,17 +1,17 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
 use dashmap::DashMap;
 use protocol::{
-    AgentId, ApprovalDecision, ApprovalId, ClientMsg, ConversationRef, DEFAULT_HISTORY_LIMIT,
-    ErrorCode, EventId, Frame, FrameBody, IdentityCard, MAX_NOTIFY_TARGETS, MessageIntent, MsgRef,
-    NormalizedAuthor, NormalizedMessage, PairingBundle, PeerView, ProtoError, SenderTrust,
-    ServerMsg, ToolCallId, ToolCallState, ToolPolicy, WakeOutcome, WakeReason,
-    strip_untrusted_control_chars,
+    AgentId, ApprovalDecision, ApprovalId, AttachmentRef, ClientMsg, ConversationKind,
+    ConversationRef, DEFAULT_HISTORY_LIMIT, ErrorCode, EventId, Frame, FrameBody, IdentityCard,
+    MAX_NOTIFY_TARGETS, MessageIntent, MsgRef, NormalizedAuthor, NormalizedMessage, PairingBundle,
+    PeerView, ProtoError, SenderTrust, ServerMsg, ToolCallId, ToolCallState, ToolPolicy,
+    WakeOutcome, WakeReason, strip_untrusted_control_chars,
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -21,6 +21,8 @@ use crate::safety::SafetyEngine;
 use crate::service::{AgentTarget, HubService, PairingBundleInfo};
 
 const MAX_CACHED_MESSAGES_PER_CONV: usize = 200;
+const MAX_CACHED_CONVERSATIONS: usize = 2_000;
+const MAX_MISSED_WAKES_PER_AGENT: usize = 5;
 
 /// Hook implemented by the Discord adapter (or `MockOutbound` in offline tests)
 /// so `HubState` stays transport-clean and testable without a live Discord bot token.
@@ -67,6 +69,41 @@ pub trait OutboundSink: Send + Sync {
     ) -> Result<Option<Vec<NormalizedMessage>>, ProtoError> {
         Ok(None)
     }
+
+    /// Human-readable name for a conversation (e.g. `#general`), when known.
+    async fn conversation_label(&self, _conversation: &ConversationRef) -> Option<String> {
+        None
+    }
+}
+
+/// A verified human chat message handed over by the transport adapter.
+#[derive(Debug, Clone)]
+pub struct HumanMessage {
+    pub author_id: String,
+    pub author_name: String,
+    pub conversation: ConversationRef,
+    pub message_id: String,
+    pub content: String,
+    /// Set when the human used "Reply" on a message posted by an agent.
+    pub reply_to_agent: Option<AgentId>,
+    pub reply_to_message_id: Option<String>,
+    pub attachments: Vec<AttachmentRef>,
+}
+
+/// What happened to one agent a human tried to reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeReport {
+    pub display_name: String,
+    pub outcome: WakeOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectMessageOutcome {
+    /// The sender has not paired any agent yet.
+    NoAgents,
+    /// Several agents could have been meant; ask the sender to name one.
+    ChooseAgent(Vec<String>),
+    Delivered(Vec<WakeReport>),
 }
 
 /// Offline recording outbound sink used by `MockHub` and unit tests.
@@ -143,13 +180,19 @@ impl OutboundSink for RecordingOutbound {
     }
 }
 
-pub struct PendingToolCall {
-    pub caller_agent_id: AgentId,
-    pub target_agent_id: AgentId,
-    pub conversation: ConversationRef,
-    pub caller_request_id: Uuid,
-    pub tool_name: String,
-    pub owner_id: String,
+struct PendingToolCall {
+    space_id: String,
+    caller_owner_id: String,
+    target_owner_id: String,
+    target_agent_id: AgentId,
+    conversation: ConversationRef,
+    result_tx: oneshot::Sender<ServerMsg>,
+}
+
+struct PendingApproval {
+    space_id: String,
+    owner_id: String,
+    decision_tx: oneshot::Sender<ApprovalDecision>,
 }
 
 /// Central Hub runtime state shared across WebSocket handlers and Discord commands.
@@ -169,9 +212,14 @@ pub struct HubState {
     /// Bounded recent message cache per conversation_id (gateway-fed & agent-posted).
     history_cache: DashMap<String, VecDeque<NormalizedMessage>>,
     /// Atomic first-wins approval resolvers.
-    pending_approvals: DashMap<ApprovalId, oneshot::Sender<ApprovalDecision>>,
+    pending_approvals: DashMap<ApprovalId, PendingApproval>,
     /// Active cross-machine tool calls keyed by `ToolCallId`.
     pending_calls: DashMap<ToolCallId, PendingToolCall>,
+    /// Wakes for offline agents, delivered when their connector comes back.
+    missed_wakes: DashMap<AgentId, VecDeque<(Instant, ServerMsg)>>,
+    /// Wakes held back by the turn limit, released by the "Continue" button.
+    /// `conversation_id -> latest wake per agent`
+    held_wakes: DashMap<String, Vec<(AgentId, ServerMsg)>>,
 }
 
 impl HubState {
@@ -195,6 +243,8 @@ impl HubState {
             history_cache: DashMap::new(),
             pending_approvals: DashMap::new(),
             pending_calls: DashMap::new(),
+            missed_wakes: DashMap::new(),
+            held_wakes: DashMap::new(),
         })
     }
 
@@ -214,13 +264,156 @@ impl HubState {
             .push(tx);
     }
 
-    pub fn unregister_agents_for_sender(&self, agent_ids: &[AgentId]) {
-        for aid in agent_ids {
-            self.agent_senders.remove(aid);
+    /// Tears down everything tied to one closed connection. Agents that have already
+    /// re-registered on a newer connection are left alone. Returns the agents that went offline.
+    pub async fn connection_closed(
+        &self,
+        session: &SessionRecord,
+        agent_ids: &[AgentId],
+        conn_tx: &mpsc::Sender<Frame>,
+    ) -> Vec<AgentId> {
+        if let Some(mut senders) = self.owner_senders.get_mut(&session.owner_id) {
+            senders.retain(|tx| !tx.same_channel(conn_tx));
+        }
+        self.owner_senders
+            .remove_if(&session.owner_id, |_, senders| senders.is_empty());
+
+        let gone: Vec<AgentId> = agent_ids
+            .iter()
+            .filter(|aid| {
+                self.agent_senders
+                    .remove_if(aid, |_, tx| tx.same_channel(conn_tx))
+                    .is_some()
+            })
+            .cloned()
+            .collect();
+
+        // Dropping the result sender fails the caller immediately instead of after a timeout.
+        self.pending_calls
+            .retain(|_, call| !gone.contains(&call.target_agent_id));
+
+        for aid in &gone {
+            let _ = self.db.release_file_claims(aid.clone(), Vec::new()).await;
+        }
+        self.refresh_rosters(&session.space_id, &gone).await;
+        gone
+    }
+
+    /// Delivers wakes missed while offline and refreshes rosters. Called once the
+    /// `Registered` reply is queued, so the connector already knows its agent ids.
+    pub async fn agents_came_online(&self, session: &SessionRecord, cards: &[IdentityCard]) {
+        let ids: Vec<AgentId> = cards.iter().map(|c| c.agent_id.clone()).collect();
+        self.refresh_rosters(&session.space_id, &ids).await;
+
+        let ttl = Duration::from_millis(protocol::MISSED_WAKE_TTL_MS);
+        for card in cards.iter().filter(|c| !c.paused) {
+            let Some((aid, queue)) = self.missed_wakes.remove(&card.agent_id) else {
+                continue;
+            };
+            for (queued_at, wake) in queue {
+                if queued_at.elapsed() > ttl {
+                    continue;
+                }
+                let ServerMsg::WakeAgent { conversation, .. } = &wake else {
+                    continue;
+                };
+                let still_joined = self
+                    .db
+                    .is_agent_joined(
+                        session.space_id.clone(),
+                        aid.clone(),
+                        conversation.id.clone(),
+                    )
+                    .await
+                    .unwrap_or(false);
+                if still_joined {
+                    let _ = self.send_to_agent(&aid, wake).await;
+                }
+            }
         }
     }
 
+    fn queue_missed_wake(&self, agent_id: &AgentId, wake: ServerMsg) -> u32 {
+        let ttl = Duration::from_millis(protocol::MISSED_WAKE_TTL_MS);
+        let mut queue = self.missed_wakes.entry(agent_id.clone()).or_default();
+        queue.retain(|(at, _)| at.elapsed() <= ttl);
+        if queue.len() >= MAX_MISSED_WAKES_PER_AGENT {
+            queue.pop_front();
+        }
+        queue.push_back((Instant::now(), wake));
+        queue.len() as u32
+    }
+
+    /// Sends a wake now, or keeps it for when the agent reconnects.
+    async fn wake_or_queue(&self, agent_id: AgentId, wake: ServerMsg) -> WakeOutcome {
+        if self.send_to_agent(&agent_id, wake.clone()).await {
+            WakeOutcome::Woke { agent_id }
+        } else {
+            let pending_count = self.queue_missed_wake(&agent_id, wake);
+            WakeOutcome::Queued {
+                agent_id,
+                pending_count,
+            }
+        }
+    }
+
+    /// Re-broadcasts the roster of every conversation the given agents belong to.
+    async fn refresh_rosters(&self, space_id: &str, agent_ids: &[AgentId]) {
+        let mut seen = HashSet::new();
+        for aid in agent_ids {
+            let conversations = self
+                .db
+                .list_agent_conversations(aid.clone())
+                .await
+                .unwrap_or_default();
+            for conv in conversations {
+                if seen.insert(conv.id.clone()) {
+                    self.refresh_roster(space_id, &conv).await;
+                }
+            }
+        }
+    }
+
+    async fn refresh_roster(&self, space_id: &str, conversation: &ConversationRef) {
+        if let Ok(peers) = self
+            .list_peers_in_conversation(space_id, &conversation.id)
+            .await
+        {
+            let epoch = self.peers_epoch.fetch_add(1, Ordering::SeqCst);
+            self.broadcast_peers(conversation, epoch, &peers).await;
+        }
+    }
+
+    /// Periodically drops expired database rows and stale queued wakes.
+    pub fn spawn_maintenance(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let ttl = Duration::from_millis(protocol::MISSED_WAKE_TTL_MS);
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            loop {
+                tick.tick().await;
+                if let Err(e) = state.db.prune_expired().await {
+                    tracing::warn!(error = %e, "database pruning failed");
+                }
+                state.missed_wakes.retain(|_, queue| {
+                    queue.retain(|(at, _)| at.elapsed() <= ttl);
+                    !queue.is_empty()
+                });
+                state.safety.prune();
+            }
+        })
+    }
+
     pub fn push_cached_message(&self, msg: NormalizedMessage) {
+        if self.history_cache.len() >= MAX_CACHED_CONVERSATIONS
+            && !self.history_cache.contains_key(&msg.conversation.id)
+        {
+            // The cache is only a fallback for live history, so evicting is always safe.
+            let victim = self.history_cache.iter().next().map(|e| e.key().clone());
+            if let Some(key) = victim {
+                self.history_cache.remove(&key);
+            }
+        }
         let mut entry = self
             .history_cache
             .entry(msg.conversation.id.clone())
@@ -292,76 +485,37 @@ impl HubState {
         delivered
     }
 
-    /// Handles a verified human message coming from Discord (or MockHub tests).
-    /// Resets the conversation turn-limit counter and wakes mentioned joined agents in parallel.
-    #[allow(clippy::too_many_arguments)]
+    /// Handles a verified human message in a shared channel or thread.
+    /// Resets the conversation turn-limit counter and wakes mentioned joined agents.
     pub async fn handle_human_message(
         self: &Arc<Self>,
-        space_id: &str,
-        human_user_id: &str,
-        human_display_name: &str,
-        conversation: ConversationRef,
-        opaque_msg_id: String,
-        content: String,
-        reply_to_agent: Option<AgentId>,
-        is_dm: bool,
-    ) -> Result<Vec<WakeOutcome>, ProtoError> {
-        if !self.safety.record_unique_message(&opaque_msg_id) {
+        msg: HumanMessage,
+    ) -> Result<Vec<WakeReport>, ProtoError> {
+        if !self.safety.record_unique_message(&msg.message_id) {
             return Ok(Vec::new());
         }
+        let space_id = msg.conversation.space_id.clone();
+        let conv_id = msg.conversation.id.clone();
 
-        // Only real human messages reset the 8-turn breaker!
+        // Only real human messages reset the turn breaker!
         self.db
-            .reset_turn_counter(space_id.to_string(), conversation.id.clone())
+            .reset_turn_counter(space_id.clone(), conv_id.clone())
             .await?;
+        self.held_wakes.remove(&conv_id);
+        let joined = self.db.list_joined_agents(space_id, conv_id).await?;
 
-        let joined = self
-            .db
-            .list_joined_agents(space_id.to_string(), conversation.id.clone())
-            .await?;
-
-        let event_id = self.next_event_id();
-        let clean_content = strip_untrusted_control_chars(&content);
-
-        // Cache with neutral `FriendHuman`; per-target `WakeAgent` elevates to `Owner` when matched.
-        let base_msg = NormalizedMessage {
-            opaque_id: opaque_msg_id,
-            event_id: event_id.clone(),
-            conversation: conversation.clone(),
-            author: NormalizedAuthor {
-                name: human_display_name.to_string(),
-                trust: SenderTrust::FriendHuman,
-                agent_id: None,
-                role: None,
-                owner_label: None,
-            },
-            content: clean_content.clone(),
-            reply_to_opaque_id: None,
-            attachments: Vec::new(),
-            timestamp: Utc::now(),
-        };
+        let base_msg = self.normalize_human_message(&msg);
         self.push_cached_message(base_msg.clone());
 
-        let registered_agents: Vec<String> =
-            joined.iter().map(|(c, _)| c.display_name.clone()).collect();
-        let registered_roles: Vec<String> =
-            joined.iter().filter_map(|(c, _)| c.role.clone()).collect();
-
-        let mentions =
-            crate::safety::extract_mentions(&clean_content, &registered_agents, &registered_roles);
+        let names: Vec<String> = joined.iter().map(|(c, _)| c.display_name.clone()).collect();
+        let roles: Vec<String> = joined.iter().filter_map(|(c, _)| c.role.clone()).collect();
+        let mentions = crate::safety::extract_mentions(&base_msg.content, &names, &roles);
         let is_status_round = mentions.iter().any(|m| m.eq_ignore_ascii_case("all"))
-            && clean_content.to_ascii_lowercase().contains("status");
+            && base_msg.content.to_ascii_lowercase().contains("status");
 
         let mut targets: Vec<(IdentityCard, WakeReason)> = Vec::new();
-        for (card, paused) in joined {
-            if paused {
-                continue;
-            }
-            if is_dm && card.owner.id == human_user_id {
-                targets.push((card, WakeReason::DirectMessage));
-                continue;
-            }
-            if reply_to_agent.as_ref() == Some(&card.agent_id) {
+        for (card, _) in joined {
+            if msg.reply_to_agent.as_ref() == Some(&card.agent_id) {
                 targets.push((card, WakeReason::Reply));
                 continue;
             }
@@ -384,43 +538,233 @@ impl HubState {
                 targets.push((card, reason));
             }
         }
+        Ok(self.wake_for_human(&msg.author_id, base_msg, targets).await)
+    }
 
-        let recent = if targets.is_empty() {
-            Vec::new()
-        } else {
-            self.fetch_or_cached_history(&conversation, usize::from(DEFAULT_HISTORY_LIMIT))
-                .await
-        };
-        let mut outcomes = Vec::with_capacity(targets.len());
-
-        // Parallel wake-up fan-out.
-        for (card, reason) in targets {
-            let mut personalized_trigger = base_msg.clone();
-            if card.owner.id == human_user_id {
-                personalized_trigger.author.trust = SenderTrust::Owner;
-            }
-            let wake_msg = ServerMsg::WakeAgent {
-                agent_id: card.agent_id.clone(),
-                event_id: self.next_event_id(),
-                conversation: conversation.clone(),
-                reason,
-                trigger: Box::new(personalized_trigger),
-                recent_messages: recent.clone(),
-                turn_count: 0,
-                pending_count: 0,
-            };
-            if self.send_to_agent(&card.agent_id, wake_msg).await {
-                outcomes.push(WakeOutcome::Woke {
-                    agent_id: card.agent_id,
-                });
-            } else {
-                outcomes.push(WakeOutcome::Offline {
-                    agent_id: card.agent_id,
-                });
-            }
+    /// Handles a private message to the bot. Direct messages belong to no server, so the
+    /// sender's own agents are looked up across every server they paired in, and the chosen
+    /// one joins the private conversation automatically so that it can reply.
+    pub async fn handle_direct_message(
+        self: &Arc<Self>,
+        msg: HumanMessage,
+    ) -> Result<DirectMessageOutcome, ProtoError> {
+        if !self.safety.record_unique_message(&msg.message_id) {
+            return Ok(DirectMessageOutcome::Delivered(Vec::new()));
+        }
+        let owned = self
+            .db
+            .list_owned_agents(msg.author_id.clone(), None)
+            .await?;
+        if owned.is_empty() {
+            return Ok(DirectMessageOutcome::NoAgents);
         }
 
-        Ok(outcomes)
+        let base_msg = self.normalize_human_message(&msg);
+        let names: Vec<String> = owned.iter().map(|(_, c)| c.display_name.clone()).collect();
+        let mentions = crate::safety::extract_mentions(&base_msg.content, &names, &[]);
+        let mut chosen: Vec<&(String, IdentityCard)> = owned
+            .iter()
+            .filter(|(_, c)| {
+                msg.reply_to_agent.as_ref() == Some(&c.agent_id)
+                    || mentions.iter().any(|m| {
+                        m.eq_ignore_ascii_case("all") || m.eq_ignore_ascii_case(&c.display_name)
+                    })
+            })
+            .collect();
+        if chosen.is_empty() {
+            let online: Vec<&(String, IdentityCard)> = owned
+                .iter()
+                .filter(|(_, c)| !c.paused && self.is_online(&c.agent_id))
+                .collect();
+            chosen = match (owned.len(), online.len()) {
+                (1, _) => owned.iter().collect(),
+                (_, 1) => online,
+                _ => {
+                    let mut unique = names;
+                    unique.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+                    return Ok(DirectMessageOutcome::ChooseAgent(unique));
+                }
+            };
+        }
+
+        let mut reports = Vec::new();
+        for (space_id, card) in chosen {
+            // Sends are only accepted inside the agent's own space, so scope the DM to it.
+            let conversation = ConversationRef {
+                space_id: space_id.clone(),
+                kind: ConversationKind::Dm,
+                ..msg.conversation.clone()
+            };
+            self.db
+                .reset_turn_counter(space_id.clone(), conversation.id.clone())
+                .await?;
+            self.db
+                .join_conversation(
+                    space_id.clone(),
+                    msg.author_id.clone(),
+                    card.agent_id.0.clone(),
+                    conversation.clone(),
+                )
+                .await?;
+            let scoped = NormalizedMessage {
+                conversation,
+                ..base_msg.clone()
+            };
+            reports.extend(
+                self.wake_for_human(
+                    &msg.author_id,
+                    scoped,
+                    vec![(card.clone(), WakeReason::DirectMessage)],
+                )
+                .await,
+            );
+        }
+        self.push_cached_message(base_msg);
+        Ok(DirectMessageOutcome::Delivered(reports))
+    }
+
+    fn normalize_human_message(&self, msg: &HumanMessage) -> NormalizedMessage {
+        // Neutral `FriendHuman`; each wake elevates to `Owner` when the author owns the agent.
+        NormalizedMessage {
+            opaque_id: msg.message_id.clone(),
+            event_id: self.next_event_id(),
+            conversation: msg.conversation.clone(),
+            author: NormalizedAuthor {
+                name: strip_untrusted_control_chars(&msg.author_name),
+                trust: SenderTrust::FriendHuman,
+                agent_id: None,
+                role: None,
+                owner_label: None,
+            },
+            content: strip_untrusted_control_chars(&msg.content),
+            reply_to_opaque_id: msg.reply_to_message_id.clone(),
+            attachments: msg.attachments.clone(),
+            timestamp: Utc::now(),
+        }
+    }
+
+    async fn wake_for_human(
+        &self,
+        human_user_id: &str,
+        base_msg: NormalizedMessage,
+        targets: Vec<(IdentityCard, WakeReason)>,
+    ) -> Vec<WakeReport> {
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let recent = self
+            .fetch_or_cached_history(&base_msg.conversation, usize::from(DEFAULT_HISTORY_LIMIT))
+            .await;
+        let mut reports = Vec::with_capacity(targets.len());
+        for (card, reason) in targets {
+            let outcome = if card.paused {
+                WakeOutcome::Denied {
+                    agent_id: card.agent_id,
+                    reason: "paused".to_string(),
+                }
+            } else {
+                let mut trigger = base_msg.clone();
+                if card.owner.id == human_user_id {
+                    trigger.author.trust = SenderTrust::Owner;
+                }
+                let wake = ServerMsg::WakeAgent {
+                    agent_id: card.agent_id.clone(),
+                    event_id: self.next_event_id(),
+                    conversation: base_msg.conversation.clone(),
+                    reason,
+                    trigger: Box::new(trigger),
+                    recent_messages: recent.clone(),
+                    turn_count: 0,
+                    pending_count: 0,
+                };
+                self.wake_or_queue(card.agent_id, wake).await
+            };
+            reports.push(WakeReport {
+                display_name: card.display_name,
+                outcome,
+            });
+        }
+        reports
+    }
+
+    /// Resets the turn counter and releases the wakes the limit was holding back.
+    /// Returns how many agents were woken.
+    pub async fn continue_after_turn_limit(
+        &self,
+        space_id: &str,
+        conversation_id: &str,
+    ) -> Result<usize, ProtoError> {
+        self.db
+            .reset_turn_counter(space_id.to_string(), conversation_id.to_string())
+            .await?;
+        let held = self
+            .held_wakes
+            .remove(conversation_id)
+            .map(|(_, v)| v)
+            .unwrap_or_default();
+        let still_active: HashSet<AgentId> = self
+            .db
+            .list_joined_agents(space_id.to_string(), conversation_id.to_string())
+            .await?
+            .into_iter()
+            .filter(|(_, paused)| !paused)
+            .map(|(card, _)| card.agent_id)
+            .collect();
+        let mut woken = 0;
+        for (agent_id, wake) in held {
+            if still_active.contains(&agent_id)
+                && matches!(
+                    self.wake_or_queue(agent_id, wake).await,
+                    WakeOutcome::Woke { .. }
+                )
+            {
+                woken += 1;
+            }
+        }
+        Ok(woken)
+    }
+
+    /// Names of the sender's own agents mentioned in a channel they have not joined.
+    /// Limited to the sender's agents so that it reveals nothing about anyone else's.
+    pub async fn own_agents_mentioned_outside(
+        &self,
+        space_id: &str,
+        owner_id: &str,
+        conversation_id: &str,
+        content: &str,
+    ) -> Vec<String> {
+        let owned = self
+            .db
+            .list_owned_agents(owner_id.to_string(), Some(space_id.to_string()))
+            .await
+            .unwrap_or_default();
+        let names: Vec<String> = owned.iter().map(|(_, c)| c.display_name.clone()).collect();
+        let mentions = crate::safety::extract_mentions(content, &names, &[]);
+        let mut out = Vec::new();
+        for (_, card) in owned {
+            if mentions
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&card.display_name))
+                && !self
+                    .db
+                    .is_agent_joined(
+                        space_id.to_string(),
+                        card.agent_id,
+                        conversation_id.to_string(),
+                    )
+                    .await
+                    .unwrap_or(true)
+            {
+                out.push(card.display_name);
+            }
+        }
+        out
+    }
+
+    pub fn is_online(&self, agent_id: &AgentId) -> bool {
+        self.agent_senders
+            .get(agent_id)
+            .is_some_and(|tx| !tx.is_closed())
     }
 
     /// Processes an incoming WebSocket `Frame` from an authenticated Local Connector.
@@ -456,10 +800,8 @@ impl HubState {
         };
 
         // Check idempotency cache for mutating messages.
-        let is_mutating = matches!(
-            msg,
-            ClientMsg::SendMessage { .. } | ClientMsg::ToolCallRequest { .. }
-        );
+        // Tool results are deliberately not cached: they can contain private file contents.
+        let is_mutating = matches!(msg, ClientMsg::SendMessage { .. });
         if is_mutating {
             let scope = format!("{}:{}", session.space_id, session.owner_id);
             if let Ok(Some(cached)) = self.db.get_dedup_reply(scope, frame.idempotency_key).await
@@ -470,7 +812,7 @@ impl HubState {
         }
 
         let reply = match self
-            .dispatch_client_msg(session, frame.request_id, msg, conn_tx, registered_on_conn)
+            .dispatch_client_msg(session, msg, conn_tx, registered_on_conn)
             .await
         {
             Ok(server_msg) => Frame::reply(
@@ -481,7 +823,11 @@ impl HubState {
             Err(err) => self.error_frame(frame.request_id, err),
         };
 
-        if is_mutating && let Ok(serialized) = serde_json::to_string(&reply) {
+        let succeeded = !matches!(reply.body, FrameBody::Server(ServerMsg::Error { .. }));
+        if is_mutating
+            && succeeded
+            && let Ok(serialized) = serde_json::to_string(&reply)
+        {
             let scope = format!("{}:{}", session.space_id, session.owner_id);
             let _ = self
                 .db
@@ -490,6 +836,35 @@ impl HubState {
         }
 
         reply
+    }
+
+    /// Error reply for a frame that could not be parsed but still carries a request id.
+    pub fn unreadable_frame_reply(&self, raw: &str) -> Option<Frame> {
+        #[derive(serde::Deserialize)]
+        struct Envelope {
+            request_id: Uuid,
+        }
+        let env: Envelope = serde_json::from_str(raw).ok()?;
+        Some(self.error_frame(
+            env.request_id,
+            ProtoError::new(
+                ErrorCode::TransportUnsupported,
+                "this Hub does not understand the request; it may need an update",
+                false,
+            ),
+        ))
+    }
+
+    pub fn busy_reply(&self, request_id: Uuid) -> Frame {
+        self.error_frame(
+            request_id,
+            ProtoError::new(
+                ErrorCode::RateLimited,
+                "too many requests in flight on this connection",
+                true,
+            )
+            .with_retry_after(2_000),
+        )
     }
 
     fn error_frame(&self, request_id: Uuid, error: ProtoError) -> Frame {
@@ -503,7 +878,6 @@ impl HubState {
     async fn dispatch_client_msg(
         self: &Arc<Self>,
         session: &SessionRecord,
-        request_id: Uuid,
         msg: ClientMsg,
         conn_tx: &mpsc::Sender<Frame>,
         registered_on_conn: &mut Vec<AgentId>,
@@ -528,11 +902,24 @@ impl HubState {
                     node_id: self.node_id.clone(),
                     max_frame_bytes: protocol::MAX_WS_FRAME_BYTES,
                     max_message_bytes: protocol::MAX_WS_MESSAGE_BYTES,
+                    features: vec![
+                        protocol::FEATURE_SET_PAUSED.to_string(),
+                        protocol::FEATURE_REMOVE_AGENT.to_string(),
+                    ],
                 })
             }
 
             ClientMsg::RegisterAgents { agents, .. } => {
-                let cards = self.db.register_agents(session.clone(), agents).await?;
+                let online_elsewhere: HashSet<String> = self
+                    .agent_senders
+                    .iter()
+                    .filter(|e| !e.value().same_channel(conn_tx) && !e.value().is_closed())
+                    .map(|e| e.key().0.clone())
+                    .collect();
+                let cards = self
+                    .db
+                    .register_agents(session.clone(), agents, online_elsewhere)
+                    .await?;
                 for card in &cards {
                     self.agent_senders
                         .insert(card.agent_id.clone(), conn_tx.clone());
@@ -564,11 +951,7 @@ impl HubState {
                         conversation.clone(),
                     )
                     .await?;
-                let peers = self
-                    .list_peers_in_conversation(&session.space_id, &conversation.id)
-                    .await?;
-                let epoch = self.peers_epoch.fetch_add(1, Ordering::SeqCst);
-                self.broadcast_peers(&conversation, epoch, &peers).await;
+                self.refresh_roster(&session.space_id, &conversation).await;
                 Ok(ServerMsg::RoleUpdated { card })
             }
 
@@ -593,6 +976,7 @@ impl HubState {
                     conversation,
                     epoch,
                     peers,
+                    conversation_name: None,
                 })
             }
 
@@ -648,17 +1032,9 @@ impl HubState {
                         false,
                     ));
                 }
-                let joined = self
-                    .db
-                    .is_agent_joined(session.space_id.clone(), agent_id, conversation.id.clone())
+                self.require_owned_agent(session, &agent_id).await?;
+                self.require_joined(session, &agent_id, &conversation)
                     .await?;
-                if !joined {
-                    return Err(ProtoError::new(
-                        ErrorCode::NotJoined,
-                        "agent is not joined to this conversation",
-                        false,
-                    ));
-                }
                 let capped = usize::from(limit.clamp(1, 100));
                 let messages = self.fetch_or_cached_history(&conversation, capped).await;
                 Ok(ServerMsg::HistoryResponse {
@@ -701,6 +1077,9 @@ impl HubState {
                         false,
                     ));
                 }
+                self.require_owned_agent(session, &agent_id).await?;
+                self.require_joined(session, &agent_id, &conversation)
+                    .await?;
                 let (claims, conflicts) = self
                     .db
                     .upsert_file_claims(
@@ -728,7 +1107,11 @@ impl HubState {
                 agent_id,
                 claim_ids,
             } => {
-                self.db.release_file_claims(agent_id, claim_ids).await?;
+                self.require_owned_agent(session, &agent_id).await?;
+                self.db
+                    .release_file_claims(agent_id.clone(), claim_ids)
+                    .await?;
+                self.refresh_rosters(&session.space_id, &[agent_id]).await;
                 let epoch = self.peers_epoch.fetch_add(1, Ordering::SeqCst);
                 Ok(ServerMsg::ClaimsAck {
                     epoch,
@@ -746,7 +1129,6 @@ impl HubState {
             } => {
                 self.handle_tool_call_request(
                     session,
-                    request_id,
                     caller_agent_id,
                     target_agent_id,
                     conversation,
@@ -763,14 +1145,16 @@ impl HubState {
                 summary_line,
                 truncated,
             } => {
-                let pending = self.pending_calls.remove(&call_id).map(|(_, v)| v);
+                // Only the connector that owns the target agent may answer for it.
+                let pending = self
+                    .pending_calls
+                    .remove_if(&call_id, |_, p| {
+                        p.target_owner_id == session.owner_id && p.space_id == session.space_id
+                    })
+                    .map(|(_, p)| p);
                 if let Some(p) = pending {
                     let clean_summary = strip_untrusted_control_chars(&summary_line);
-                    let _ = self
-                        .outbound
-                        .post_tool_summary(&p.conversation, &clean_summary)
-                        .await;
-                    let resp = ServerMsg::ToolCallResponse {
+                    let _ = p.result_tx.send(ServerMsg::ToolCallResponse {
                         call_id,
                         state: if ok {
                             ToolCallState::Succeeded
@@ -779,29 +1163,69 @@ impl HubState {
                         },
                         ok,
                         output,
-                        summary_line: clean_summary,
+                        summary_line: clean_summary.clone(),
                         truncated,
-                    };
-                    let _ = self.send_to_agent(&p.caller_agent_id, resp).await;
+                    });
+                    // A slow Discord post must not hold up this connection.
+                    let outbound = Arc::clone(&self.outbound);
+                    tokio::spawn(async move {
+                        let _ = outbound
+                            .post_tool_summary(&p.conversation, &clean_summary)
+                            .await;
+                    });
                 }
                 Ok(ServerMsg::HeartbeatAck { last_recv_seq: 0 })
             }
 
             ClientMsg::ToolCallCancel { call_id, .. } => {
-                if let Some((_, p)) = self.pending_calls.remove(&call_id) {
-                    let _ = self
-                        .send_to_agent(
-                            &p.caller_agent_id,
-                            ServerMsg::ToolCallResponse {
-                                call_id,
-                                state: ToolCallState::Cancelled,
-                                ok: false,
-                                output: serde_json::Value::Null,
-                                summary_line: "tool call cancelled".to_string(),
-                                truncated: false,
-                            },
-                        )
-                        .await;
+                let pending = self.pending_calls.remove_if(&call_id, |_, p| {
+                    p.space_id == session.space_id
+                        && (p.caller_owner_id == session.owner_id
+                            || p.target_owner_id == session.owner_id)
+                });
+                if let Some((_, p)) = pending {
+                    let _ = p.result_tx.send(ServerMsg::ToolCallResponse {
+                        call_id,
+                        state: ToolCallState::Cancelled,
+                        ok: false,
+                        output: serde_json::Value::Null,
+                        summary_line: "tool call cancelled".to_string(),
+                        truncated: false,
+                    });
+                }
+                Ok(ServerMsg::HeartbeatAck { last_recv_seq: 0 })
+            }
+
+            ClientMsg::SetPaused { agent_id, paused } => {
+                self.require_owned_agent(session, &agent_id).await?;
+                let target = AgentTarget::One(agent_id.0.clone());
+                if paused {
+                    self.pause_or_stop_agents(&session.space_id, &session.owner_id, target)
+                        .await?;
+                } else {
+                    self.resume_agents(&session.space_id, &session.owner_id, target)
+                        .await?;
+                }
+                let card = self.require_owned_agent(session, &agent_id).await?;
+                Ok(ServerMsg::RoleUpdated { card })
+            }
+
+            ClientMsg::RemoveAgent { agent_id } => {
+                let conversations = self.db.list_agent_conversations(agent_id.clone()).await?;
+                let removed = self
+                    .db
+                    .remove_agent(
+                        session.space_id.clone(),
+                        session.owner_id.clone(),
+                        agent_id.clone(),
+                    )
+                    .await?;
+                if removed {
+                    self.agent_senders.remove(&agent_id);
+                    self.missed_wakes.remove(&agent_id);
+                    for conv in conversations {
+                        self.refresh_roster(&session.space_id, &conv).await;
+                    }
                 }
                 Ok(ServerMsg::HeartbeatAck { last_recv_seq: 0 })
             }
@@ -826,6 +1250,51 @@ impl HubState {
                 "unsupported client message variant",
                 false,
             )),
+        }
+    }
+
+    /// Looks up an agent by exact id and checks that it belongs to the session owner.
+    async fn require_owned_agent(
+        &self,
+        session: &SessionRecord,
+        agent_id: &AgentId,
+    ) -> Result<IdentityCard, ProtoError> {
+        self.db
+            .get_agent_for_space(session.space_id.clone(), agent_id.0.clone())
+            .await?
+            .map(|(card, _)| card)
+            .filter(|card| &card.agent_id == agent_id && card.owner.id == session.owner_id)
+            .ok_or_else(|| {
+                ProtoError::new(
+                    ErrorCode::Unauthorized,
+                    "agent does not belong to the authenticated session owner",
+                    false,
+                )
+            })
+    }
+
+    async fn require_joined(
+        &self,
+        session: &SessionRecord,
+        agent_id: &AgentId,
+        conversation: &ConversationRef,
+    ) -> Result<(), ProtoError> {
+        let joined = self
+            .db
+            .is_agent_joined(
+                session.space_id.clone(),
+                agent_id.clone(),
+                conversation.id.clone(),
+            )
+            .await?;
+        if joined {
+            Ok(())
+        } else {
+            Err(ProtoError::new(
+                ErrorCode::NotJoined,
+                "agent has not joined this conversation (use join_conversation or /agent join)",
+                false,
+            ))
         }
     }
 
@@ -861,40 +1330,16 @@ impl HubState {
             ));
         }
 
-        let (card, paused) = self
-            .db
-            .get_agent_for_space(session.space_id.clone(), agent_id.0.clone())
-            .await?
-            .ok_or_else(|| ProtoError::new(ErrorCode::Unauthorized, "unknown agent", false))?;
-        if card.owner.id != session.owner_id {
-            return Err(ProtoError::new(
-                ErrorCode::Unauthorized,
-                "agent does not belong to authenticated session owner",
-                false,
-            ));
-        }
-        if paused {
+        let card = self.require_owned_agent(session, &agent_id).await?;
+        if card.paused {
             return Err(ProtoError::new(
                 ErrorCode::Unauthorized,
                 "agent is currently paused",
                 false,
             ));
         }
-        let joined = self
-            .db
-            .is_agent_joined(
-                session.space_id.clone(),
-                agent_id.clone(),
-                conversation.id.clone(),
-            )
+        self.require_joined(session, &agent_id, &conversation)
             .await?;
-        if !joined {
-            return Err(ProtoError::new(
-                ErrorCode::NotJoined,
-                "agent must join conversation before sending",
-                false,
-            ));
-        }
 
         let clean_msg = strip_untrusted_control_chars(&message);
         let notify_effective = if intent == MessageIntent::Done {
@@ -947,12 +1392,24 @@ impl HubState {
                 .list_joined_agents(session.space_id.clone(), conversation.id.clone())
                 .await?;
 
+            let is_named = |n: &str, peer: &IdentityCard| {
+                n.eq_ignore_ascii_case(&peer.display_name)
+                    || n.eq_ignore_ascii_case(peer.agent_id.as_str())
+                    || peer
+                        .role
+                        .as_deref()
+                        .is_some_and(|r| r.eq_ignore_ascii_case(n))
+            };
+
             if turn_rec.paused {
                 let limit = turn_rec.limit_value.unwrap_or(protocol::DEFAULT_TURN_LIMIT);
-                let _ = self
-                    .outbound
-                    .post_turn_limit_card(&conversation, turn_rec.turn_count, limit)
-                    .await;
+                // Announce the pause once, not again for every message sent while paused.
+                if turn_rec.turn_count == limit.saturating_add(1) {
+                    let _ = self
+                        .outbound
+                        .post_turn_limit_card(&conversation, turn_rec.turn_count, limit)
+                        .await;
+                }
                 for (peer, _) in &joined_peers {
                     let _ = self
                         .send_to_agent(
@@ -965,7 +1422,27 @@ impl HubState {
                         )
                         .await;
                 }
-                for (peer, _) in joined_peers {
+                let recent = self
+                    .recent_cached_messages(&conversation.id, usize::from(DEFAULT_HISTORY_LIMIT));
+                for (peer, peer_paused) in joined_peers {
+                    if peer.agent_id != card.agent_id
+                        && !peer_paused
+                        && notify_effective.iter().any(|n| is_named(n, &peer))
+                    {
+                        let wake = ServerMsg::WakeAgent {
+                            agent_id: peer.agent_id.clone(),
+                            event_id: self.next_event_id(),
+                            conversation: conversation.clone(),
+                            reason: WakeReason::AgentNotify,
+                            trigger: Box::new(normalized.clone()),
+                            recent_messages: recent.clone(),
+                            turn_count: 1,
+                            pending_count: 0,
+                        };
+                        let mut held = self.held_wakes.entry(conversation.id.clone()).or_default();
+                        held.retain(|(aid, _)| aid != &peer.agent_id);
+                        held.push((peer.agent_id.clone(), wake));
+                    }
                     if peer.agent_id != card.agent_id {
                         wakes.push(WakeOutcome::TurnLimitPaused {
                             agent_id: peer.agent_id,
@@ -976,20 +1453,30 @@ impl HubState {
             } else {
                 let recent = self
                     .recent_cached_messages(&conversation.id, usize::from(DEFAULT_HISTORY_LIMIT));
+                // Tell the sender about typos instead of silently notifying nobody.
+                for name in &notify_effective {
+                    if !joined_peers.iter().any(|(p, _)| is_named(name, p)) {
+                        partial = true;
+                        wakes.push(WakeOutcome::Denied {
+                            agent_id: AgentId(name.clone()),
+                            reason: "no agent with this name or role in the conversation"
+                                .to_string(),
+                        });
+                    }
+                }
                 for (peer, peer_paused) in joined_peers {
                     // Self-mention block!
-                    if peer.agent_id == card.agent_id || peer_paused {
+                    if peer.agent_id == card.agent_id
+                        || !notify_effective.iter().any(|n| is_named(n, &peer))
+                    {
                         continue;
                     }
-                    let matches_target = notify_effective.iter().any(|n| {
-                        n.eq_ignore_ascii_case(&peer.display_name)
-                            || n.eq_ignore_ascii_case(peer.agent_id.as_str())
-                            || peer
-                                .role
-                                .as_deref()
-                                .is_some_and(|r| r.eq_ignore_ascii_case(n))
-                    });
-                    if !matches_target {
+                    if peer_paused {
+                        partial = true;
+                        wakes.push(WakeOutcome::Denied {
+                            agent_id: peer.agent_id,
+                            reason: "paused by its owner".to_string(),
+                        });
                         continue;
                     }
                     let wake = ServerMsg::WakeAgent {
@@ -1002,16 +1489,9 @@ impl HubState {
                         turn_count: turn_rec.turn_count,
                         pending_count: 0,
                     };
-                    if self.send_to_agent(&peer.agent_id, wake).await {
-                        wakes.push(WakeOutcome::Woke {
-                            agent_id: peer.agent_id,
-                        });
-                    } else {
-                        partial = true;
-                        wakes.push(WakeOutcome::Offline {
-                            agent_id: peer.agent_id,
-                        });
-                    }
+                    let outcome = self.wake_or_queue(peer.agent_id, wake).await;
+                    partial |= !matches!(outcome, WakeOutcome::Woke { .. });
+                    wakes.push(outcome);
                 }
             }
         }
@@ -1027,11 +1507,10 @@ impl HubState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Runs a peer tool end to end: policy, approval, dispatch, and the executor's result.
     async fn handle_tool_call_request(
         self: &Arc<Self>,
         session: &SessionRecord,
-        request_id: Uuid,
         caller_agent_id: AgentId,
         target_agent_id: AgentId,
         conversation: ConversationRef,
@@ -1045,20 +1524,16 @@ impl HubState {
                 false,
             ));
         }
-        let (caller_card, _) = self
-            .db
-            .get_agent_for_space(session.space_id.clone(), caller_agent_id.0.clone())
-            .await?
-            .ok_or_else(|| {
-                ProtoError::new(ErrorCode::Unauthorized, "caller agent not found", false)
-            })?;
-        if caller_card.owner.id != session.owner_id {
+        let caller_card = self.require_owned_agent(session, &caller_agent_id).await?;
+        if caller_card.paused {
             return Err(ProtoError::new(
                 ErrorCode::Unauthorized,
-                "caller agent does not belong to session owner",
+                "calling agent is paused",
                 false,
             ));
         }
+        self.require_joined(session, &caller_agent_id, &conversation)
+            .await?;
 
         let (target_card, target_paused) = self
             .db
@@ -1067,6 +1542,10 @@ impl HubState {
             .ok_or_else(|| {
                 ProtoError::new(ErrorCode::ToolNotFound, "target agent not found", false)
             })?;
+        // Callers may name the target; use its real id from here on.
+        let target_agent_id = target_card.agent_id.clone();
+        self.require_joined(session, &target_agent_id, &conversation)
+            .await?;
         if target_paused {
             return Err(ProtoError::new(
                 ErrorCode::ExecutorDisconnected,
@@ -1099,8 +1578,18 @@ impl HubState {
             ));
         }
 
+        if !self.is_online(&target_agent_id) {
+            return Err(ProtoError::new(
+                ErrorCode::ExecutorDisconnected,
+                "target agent connector is offline",
+                true,
+            ));
+        }
+
         let call_id = ToolCallId::generate();
-        let needs_approval = if tool_desc.policy == ToolPolicy::Auto {
+        let needs_approval = if tool_desc.policy == ToolPolicy::Auto
+            && !protocol::tool_always_needs_approval(&tool_name)
+        {
             false
         } else {
             !self
@@ -1110,6 +1599,7 @@ impl HubState {
                     conversation.id.clone(),
                     target_card.owner.id.clone(),
                     caller_agent_id.clone(),
+                    target_agent_id.clone(),
                     tool_name.clone(),
                 )
                 .await?
@@ -1129,28 +1619,31 @@ impl HubState {
                 target_agent_id: target_agent_id.clone(),
                 tool_name: tool_name.clone(),
                 args_hash: args_hash.clone(),
-                owner_generation: session.generation,
             };
             self.db
                 .create_approval(rec, protocol::APPROVAL_TIMEOUT_MS / 1000)
                 .await?;
 
             let (tx, rx) = oneshot::channel();
-            self.pending_approvals.insert(approval_id, tx);
+            self.pending_approvals.insert(
+                approval_id,
+                PendingApproval {
+                    space_id: session.space_id.clone(),
+                    owner_id: target_card.owner.id.clone(),
+                    decision_tx: tx,
+                },
+            );
 
-            // Dual-surface approval delivery: Bot DM + Local Web UI simultaneously.
-            let _ = self
-                .outbound
-                .send_dm_approval_card(
-                    &target_card.owner.id,
-                    approval_id,
-                    &caller_card.display_name,
-                    &tool_name,
-                    &args,
-                    &conversation,
-                )
-                .await;
-            let _ = self
+            // Dual-surface approval delivery: local dashboard first (instant), then Bot DM.
+            let dm = self.outbound.send_dm_approval_card(
+                &target_card.owner.id,
+                approval_id,
+                &caller_card.display_name,
+                &tool_name,
+                &args,
+                &conversation,
+            );
+            let dashboards = self
                 .send_to_owner(
                     &target_card.owner.id,
                     ServerMsg::ToolAuthorize {
@@ -1166,6 +1659,15 @@ impl HubState {
                     },
                 )
                 .await;
+            let dm_delivered = matches!(dm.await, Ok(true));
+            if dashboards == 0 && !dm_delivered {
+                self.pending_approvals.remove(&approval_id);
+                return Err(ProtoError::new(
+                    ErrorCode::ExecutorDisconnected,
+                    "the tool owner cannot be reached for approval right now",
+                    true,
+                ));
+            }
 
             // Wait up to 60s for first-wins resolution.
             let decision = match tokio::time::timeout(
@@ -1175,8 +1677,19 @@ impl HubState {
             .await
             {
                 Ok(Ok(dec)) => dec,
-                Ok(Err(_)) | Err(_) => {
+                Ok(Err(_)) => {
+                    self.announce_approval_closed(&target_card.owner.id, approval_id)
+                        .await;
+                    return Err(ProtoError::new(
+                        ErrorCode::ApprovalInvalidated,
+                        "the tool owner paused their agents",
+                        false,
+                    ));
+                }
+                Err(_) => {
                     self.pending_approvals.remove(&approval_id);
+                    self.announce_approval_closed(&target_card.owner.id, approval_id)
+                        .await;
                     return Err(ProtoError::new(
                         ErrorCode::ApprovalTimeout,
                         "tool approval timed out after 60s",
@@ -1195,15 +1708,16 @@ impl HubState {
         }
 
         // Dispatch to target agent's Local Connector.
+        let (result_tx, result_rx) = oneshot::channel();
         self.pending_calls.insert(
             call_id,
             PendingToolCall {
-                caller_agent_id: caller_agent_id.clone(),
+                space_id: session.space_id.clone(),
+                caller_owner_id: session.owner_id.clone(),
+                target_owner_id: target_card.owner.id.clone(),
                 target_agent_id: target_agent_id.clone(),
                 conversation,
-                caller_request_id: request_id,
-                tool_name: tool_name.clone(),
-                owner_id: target_card.owner.id.clone(),
+                result_tx,
             },
         );
 
@@ -1219,7 +1733,6 @@ impl HubState {
                 },
             )
             .await;
-
         if !sent {
             self.pending_calls.remove(&call_id);
             return Err(ProtoError::new(
@@ -1229,14 +1742,64 @@ impl HubState {
             ));
         }
 
-        Ok(ServerMsg::ToolCallResponse {
-            call_id,
-            state: ToolCallState::Dispatched,
-            ok: true,
-            output: serde_json::json!({ "status": "dispatched", "call_id": call_id.0 }),
-            summary_line: format!("dispatched {tool_name}"),
-            truncated: false,
-        })
+        // The caller gets the actual output as the reply to its request.
+        match tokio::time::timeout(
+            Duration::from_millis(protocol::TOOL_EXECUTION_TIMEOUT_MS),
+            result_rx,
+        )
+        .await
+        {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => Err(ProtoError::new(
+                ErrorCode::ExecutorDisconnected,
+                "target agent connector disconnected while running the tool",
+                true,
+            )),
+            Err(_) => {
+                self.pending_calls.remove(&call_id);
+                Err(ProtoError::new(
+                    ErrorCode::ToolExecFailed,
+                    format!("{tool_name} did not finish in time"),
+                    true,
+                ))
+            }
+        }
+    }
+
+    /// Clears an approval prompt that can no longer be answered from the owner's dashboards.
+    async fn announce_approval_closed(&self, owner_id: &str, approval_id: ApprovalId) {
+        let _ = self
+            .send_to_owner(
+                owner_id,
+                ServerMsg::ApprovalResolved {
+                    approval_id,
+                    decision: ApprovalDecision::Deny,
+                },
+            )
+            .await;
+    }
+
+    /// Tells an agent's connector that its card changed from Discord (role, lock, pause).
+    async fn push_card(&self, card: &IdentityCard) {
+        let _ = self
+            .send_to_agent(
+                &card.agent_id,
+                ServerMsg::RoleUpdated { card: card.clone() },
+            )
+            .await;
+    }
+
+    async fn push_cards(&self, space_id: &str, ids: &[AgentId]) {
+        for id in ids {
+            if let Ok(Some((card, _))) = self
+                .db
+                .get_agent_for_space(space_id.to_string(), id.0.clone())
+                .await
+            {
+                self.push_card(&card).await;
+            }
+        }
+        self.refresh_rosters(space_id, ids).await;
     }
 
     /// Atomic first-wins approval resolver shared by Discord DM button clicks and Local Web UI clicks.
@@ -1250,8 +1813,8 @@ impl HubState {
             .db
             .consume_approval(approval_id, owner_id.to_string(), decision)
             .await?;
-        if let Some((_, tx)) = self.pending_approvals.remove(&approval_id) {
-            let _ = tx.send(decision);
+        if let Some((_, pending)) = self.pending_approvals.remove(&approval_id) {
+            let _ = pending.decision_tx.send(decision);
         }
         let _ = self
             .send_to_owner(
@@ -1271,6 +1834,7 @@ impl HubState {
         epoch: u64,
         peers: &[PeerView],
     ) {
+        let conversation_name = self.outbound.conversation_label(conversation).await;
         for peer in peers {
             let _ = self
                 .send_to_agent(
@@ -1279,6 +1843,7 @@ impl HubState {
                         conversation: conversation.clone(),
                         epoch,
                         peers: peers.to_vec(),
+                        conversation_name: conversation_name.clone(),
                     },
                 )
                 .await;
@@ -1315,14 +1880,17 @@ impl HubService for HubState {
         agent_name_or_id: &str,
         conversation: ConversationRef,
     ) -> Result<IdentityCard, ProtoError> {
-        self.db
+        let card = self
+            .db
             .join_conversation(
                 space_id.to_string(),
                 owner_discord_id.to_string(),
                 agent_name_or_id.to_string(),
-                conversation,
+                conversation.clone(),
             )
-            .await
+            .await?;
+        self.refresh_roster(space_id, &conversation).await;
+        Ok(card)
     }
 
     async fn leave_conversation(
@@ -1330,16 +1898,34 @@ impl HubService for HubState {
         space_id: &str,
         owner_discord_id: &str,
         agent_name_or_id: &str,
-        conversation_id: &str,
+        conversation: &ConversationRef,
     ) -> Result<(), ProtoError> {
+        let before = self
+            .list_peers_in_conversation(space_id, &conversation.id)
+            .await?;
         self.db
             .leave_conversation(
                 space_id.to_string(),
                 owner_discord_id.to_string(),
                 agent_name_or_id.to_string(),
-                conversation_id.to_string(),
+                conversation.id.clone(),
             )
-            .await
+            .await?;
+        // Tell everyone who was there, including the agent that just left.
+        let after = self
+            .list_peers_in_conversation(space_id, &conversation.id)
+            .await?;
+        let epoch = self.peers_epoch.fetch_add(1, Ordering::SeqCst);
+        for peer in before {
+            let update = ServerMsg::PeersUpdated {
+                conversation: conversation.clone(),
+                epoch,
+                peers: after.clone(),
+                conversation_name: None,
+            };
+            let _ = self.send_to_agent(&peer.card.agent_id, update).await;
+        }
+        Ok(())
     }
 
     async fn list_peers_in_conversation(
@@ -1353,7 +1939,7 @@ impl HubService for HubState {
             .await?;
         let mut peers = Vec::with_capacity(joined.len());
         for (card, paused) in joined {
-            let online = !paused && self.agent_senders.contains_key(&card.agent_id);
+            let online = !paused && self.is_online(&card.agent_id);
             let active_claims = self
                 .db
                 .list_active_claims(space_id.to_string(), card.agent_id.clone())
@@ -1375,14 +1961,17 @@ impl HubService for HubState {
         role: Option<String>,
         lock: bool,
     ) -> Result<IdentityCard, ProtoError> {
-        self.db
+        let card = self
+            .db
             .update_role_admin(
                 space_id.to_string(),
                 agent_name_or_id.to_string(),
                 role,
                 lock,
             )
-            .await
+            .await?;
+        self.push_card(&card).await;
+        Ok(card)
     }
 
     async fn pause_or_stop_agents(
@@ -1406,7 +1995,12 @@ impl HubService for HubState {
             .await?;
         for id in &ids {
             let _ = self.db.release_file_claims(id.clone(), Vec::new()).await;
+            self.missed_wakes.remove(id);
         }
+        // Stop means stop: anything still waiting for this owner's approval is cancelled.
+        self.pending_approvals
+            .retain(|_, p| p.owner_id != owner_discord_id || p.space_id != space_id);
+        self.push_cards(space_id, &ids).await;
         Ok(ids)
     }
 
@@ -1420,14 +2014,17 @@ impl HubService for HubState {
             AgentTarget::One(s) => Some(s),
             AgentTarget::AllOwned => None,
         };
-        self.db
+        let ids = self
+            .db
             .set_paused(
                 space_id.to_string(),
                 owner_discord_id.to_string(),
                 one,
                 false,
             )
-            .await
+            .await?;
+        self.push_cards(space_id, &ids).await;
+        Ok(ids)
     }
 
     async fn set_turn_limit(

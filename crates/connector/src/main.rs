@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use connector::cli::{Cli, Commands};
 use connector::config::{
@@ -10,7 +10,7 @@ use connector::daemon::run_daemon;
 use connector::daemon_lock::{default_state_dir, read_daemon_state};
 use connector::ide::McpEndpointConfig;
 use connector::ide::configurators::{apply_patch_with_backup, detect_installed_ides};
-use connector::mcp_stdio::run_mcp_stdio_shim;
+use connector::mcp_stdio::{daemon_answers, run_mcp_stdio_shim};
 use protocol::PairingBundle;
 
 #[tokio::main]
@@ -30,38 +30,33 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Daemon { repo } => {
             let repo_root = repo.or_else(|| std::env::current_dir().ok());
-            run_daemon(cli.port, state_dir, repo_root).await?;
+            // Reusing the last port keeps bookmarks and IDE configs valid.
+            let port = cli.port.unwrap_or_else(|| {
+                load_config(&config_path_in(&state_dir))
+                    .map(|c| c.default_port)
+                    .unwrap_or(protocol::DEFAULT_LOCAL_PORT)
+            });
+            run_daemon(port, state_dir, repo_root).await?;
         }
         Commands::Mcp { agent } => {
-            run_mcp_stdio_shim(&state_dir, agent.as_deref()).await?;
+            run_mcp_stdio_shim(&state_dir, cli.port, agent.as_deref()).await?;
         }
         Commands::Login { bundle, profile } => {
             let decoded = PairingBundle::decode(&bundle)
                 .map_err(|e| anyhow::anyhow!("invalid pairing bundle: {e}"))?;
             let cfg_path = config_path_in(&state_dir);
 
-            // If local daemon is already running, let the daemon exchange + persist + connect live!
+            // A running daemon pairs and connects by itself; a code works only once, so do not
+            // try a second way if that fails.
             let mut paired_live = false;
-            if let Ok(st) = read_daemon_state(&state_dir) {
-                let client = reqwest::Client::new();
-                if let Ok(csrf_resp) = client
-                    .get(format!("http://127.0.0.1:{}/api/csrf", st.port))
-                    .send()
-                    .await
-                    && let Ok(csrf_json) = csrf_resp.json::<serde_json::Value>().await
-                    && let Some(csrf) = csrf_json.get("csrf_token").and_then(|v| v.as_str())
-                {
-                    let pair_resp = client
-                        .post(format!("http://127.0.0.1:{}/api/pair", st.port))
-                        .header("X-CSRF-Token", csrf)
-                        .json(&serde_json::json!({ "bundle": bundle }))
-                        .send()
-                        .await?;
-                    eprintln!("Live daemon pair response: HTTP {}", pair_resp.status());
-                    if pair_resp.status().is_success() {
-                        paired_live = true;
-                    }
-                }
+            if let Some(daemon) = LiveDaemon::find(&state_dir).await {
+                daemon
+                    .post(
+                        "/api/pair",
+                        &serde_json::json!({ "bundle": bundle, "profile": profile }),
+                    )
+                    .await?;
+                paired_live = true;
             }
 
             if !paired_live {
@@ -77,7 +72,10 @@ async fn main() -> Result<()> {
                     .send()
                     .await?;
                 if !resp.status().is_success() {
-                    anyhow::bail!("Hub rejected pairing bundle (HTTP {})", resp.status());
+                    anyhow::bail!(
+                        "the Hub refused this pairing code (HTTP {}). Codes work once and for 5 minutes; run /agent connect in Discord for a new one",
+                        resp.status()
+                    );
                 }
                 let json: serde_json::Value = resp.json().await?;
                 let session_token = json
@@ -122,18 +120,56 @@ async fn main() -> Result<()> {
             let display_name = name.unwrap_or_else(|| "Atlas".to_string());
             let validated =
                 protocol::validate_display_name(&display_name).map_err(|e| anyhow::anyhow!(e))?;
-            let repo_dir = repo.or_else(|| std::env::current_dir().ok());
+            if let Some(id) = &driver {
+                connector::drivers::validate_driver(id, model.as_deref())
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            }
+            let repo_dir = match repo {
+                Some(dir) => Some(
+                    std::path::absolute(&dir)
+                        .with_context(|| format!("invalid folder {}", dir.display()))?,
+                ),
+                None => std::env::current_dir().ok(),
+            };
+
+            // A running daemon owns the config file and would overwrite changes made behind it.
+            if let Some(daemon) = LiveDaemon::find(&state_dir).await {
+                daemon
+                    .post(
+                        "/api/agents",
+                        &serde_json::json!({
+                            "display_name": validated,
+                            "preset_role": role,
+                            "driver": driver,
+                            "driver_model": model,
+                            "share_repo_fingerprint": share_repo,
+                            "repo_dir": repo_dir,
+                        }),
+                    )
+                    .await?;
+                eprintln!(
+                    "Added '{validated}' to the running daemon ({}).",
+                    daemon.url
+                );
+                return Ok(());
+            }
+            let previous = cfg
+                .agents
+                .iter()
+                .find(|a| a.display_name.eq_ignore_ascii_case(&validated))
+                .cloned()
+                .unwrap_or_default();
             cfg.agents
                 .retain(|a| !a.display_name.eq_ignore_ascii_case(&validated));
             cfg.agents.push(AgentProfileConfig {
-                agent_id: None,
                 display_name: validated.clone(),
                 preset_role: role.clone(),
                 repo_dir,
                 share_repo_fingerprint: share_repo,
                 driver: driver.clone(),
                 driver_model: model.clone(),
-                tool_policies: Default::default(),
+                // Setting up an agent again keeps its identity and permissions.
+                ..previous
             });
             save_config_atomic(&cfg_path, &cfg)?;
             eprintln!(
@@ -150,12 +186,31 @@ async fn main() -> Result<()> {
         }
         Commands::SetupIde { ide, agent, apply } => {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-connector"));
-            let agent_name = agent.unwrap_or_else(|| "Atlas".to_string());
+            let agent_name = match agent {
+                Some(name) => name,
+                None => {
+                    let cfg = load_config(&config_path_in(&state_dir))?;
+                    match cfg.agents.as_slice() {
+                        [] => "Atlas".to_string(),
+                        [one] => one.display_name.clone(),
+                        many => anyhow::bail!(
+                            "you have several agents; add --agent with one of: {}",
+                            many.iter()
+                                .map(|a| a.display_name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    }
+                }
+            };
             let mcp = McpEndpointConfig {
                 server_name: "agent-connector".to_string(),
                 binary_path: exe,
                 agent_name: agent_name.clone(),
-                http_url: format!("http://127.0.0.1:{}/mcp?agent={agent_name}", cli.port),
+                http_url: format!(
+                    "http://127.0.0.1:{}/mcp?agent={agent_name}",
+                    cli.port.unwrap_or(protocol::DEFAULT_LOCAL_PORT)
+                ),
                 bearer_token_env: "AGENT_CONNECTOR_TOKEN".to_string(),
             };
             let mut patches = detect_installed_ides(&mcp);
@@ -163,7 +218,10 @@ async fn main() -> Result<()> {
                 patches.retain(|p| p.ide_name.eq_ignore_ascii_case(&filter));
             }
             if patches.is_empty() {
-                eprintln!("No installed IDE MCP configs detected automatically.");
+                eprintln!(
+                    "No supported IDE found. Add this command as an MCP server in your IDE:\n  {} mcp --agent {agent_name}",
+                    mcp.binary_path.display()
+                );
                 return Ok(());
             }
             for patch in patches {
@@ -186,30 +244,97 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Status => match read_daemon_state(&state_dir) {
-            Ok(st) => {
-                eprintln!(
-                    "Daemon running (pid={}, url=http://127.0.0.1:{}, protocol=v{})",
-                    st.pid, st.port, st.protocol_version
-                );
-                let client = reqwest::Client::new();
-                if let Ok(resp) = client
-                    .get(format!("http://127.0.0.1:{}/api/state", st.port))
-                    .send()
-                    .await
-                    && let Ok(text) = resp.text().await
-                {
-                    eprintln!("{text}");
-                }
-            }
-            Err(_) => {
-                eprintln!(
-                    "Daemon is not running (no daemon.state in {}).",
-                    state_dir.display()
-                );
+        Commands::Status => match LiveDaemon::find(&state_dir).await {
+            Some(daemon) => print_status(&daemon).await?,
+            None => {
+                eprintln!("The connector is not running. Start it with: agent-connector daemon");
+                std::process::exit(1);
             }
         },
     }
 
+    Ok(())
+}
+
+/// The daemon that is running right now, if any.
+struct LiveDaemon {
+    url: String,
+    client: reqwest::Client,
+}
+
+impl LiveDaemon {
+    async fn find(state_dir: &Path) -> Option<Self> {
+        let st = read_daemon_state(state_dir).ok()?;
+        // The state file outlives a crashed daemon, and another program may use its port now.
+        daemon_answers(&st).await.then(|| Self {
+            url: format!("http://127.0.0.1:{}", st.port),
+            client: reqwest::Client::new(),
+        })
+    }
+
+    async fn get(&self, path: &str) -> Result<serde_json::Value> {
+        let resp = self
+            .client
+            .get(format!("{}{path}", self.url))
+            .send()
+            .await?;
+        Ok(resp.error_for_status()?.json().await?)
+    }
+
+    async fn post(&self, path: &str, body: &serde_json::Value) -> Result<()> {
+        let csrf = self.get("/api/csrf").await?;
+        let resp = self
+            .client
+            .post(format!("{}{path}", self.url))
+            .header("X-CSRF-Token", csrf["csrf_token"].as_str().unwrap_or(""))
+            .json(body)
+            .send()
+            .await?;
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let status = resp.status();
+        let reply: serde_json::Value = resp.json().await.unwrap_or_default();
+        match reply["error"].as_str() {
+            Some(message) => anyhow::bail!("{message}"),
+            None => anyhow::bail!("the daemon answered HTTP {status}"),
+        }
+    }
+}
+
+async fn print_status(daemon: &LiveDaemon) -> Result<()> {
+    let state = daemon.get("/api/state").await?;
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+    eprintln!("Dashboard: {}", daemon.url);
+    let hub = text(&state["hub_url"]);
+    match state["status"].as_str().unwrap_or("") {
+        "connected" => eprintln!("Hub:       connected to {hub}"),
+        "not_paired" => eprintln!("Hub:       not paired yet (run /agent connect in Discord)"),
+        _ => eprintln!(
+            "Hub:       not connected. {}",
+            text(&state["status_detail"])
+        ),
+    }
+    let agents = state["agents"].as_array().cloned().unwrap_or_default();
+    if agents.is_empty() {
+        eprintln!("Agents:    none yet");
+    }
+    for agent in agents {
+        let answers = agent["driver"]
+            .as_str()
+            .map_or("answers from your IDE".to_string(), |d| {
+                format!("answers with {d}")
+            });
+        let paused = if agent["paused"] == true {
+            ", paused"
+        } else {
+            ""
+        };
+        let channels = agent["conversations"].as_array().map_or(0, Vec::len);
+        eprintln!(
+            "Agent:     {} ({answers}{paused}), in {channels} channel(s)",
+            text(&agent["display_name"])
+        );
+    }
     Ok(())
 }

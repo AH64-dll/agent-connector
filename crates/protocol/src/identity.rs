@@ -62,6 +62,9 @@ pub struct IdentityCard {
     pub repo_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
+    /// Paused by its owner (from Discord or the local dashboard): it is never woken.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 /// A leased soft file claim announced on a shared repository.

@@ -1,34 +1,28 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
-use axum::middleware;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use protocol::{
-    AgentId, ApprovalDecision, ApprovalId, ClientMsg, ConversationKind, ConversationRef, Frame,
-    FrameBody, HEARTBEAT_INTERVAL_MS, IdentityCard, LocalAgentSpec, MessageIntent,
-    NormalizedMessage, PairingBundle, PeerView, ServerMsg, ToolDescriptor, ToolPolicy, TransportId,
+    AgentId, ApprovalId, ClientMsg, ConversationRef, Frame, FrameBody, HEARTBEAT_INTERVAL_MS,
+    IdentityCard, LocalAgentSpec, MessageIntent, NormalizedMessage, PairingBundle, PeerView,
+    SenderTrust, ServerMsg, ToolDescriptor, ToolPolicy,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::WebAssets;
+pub use crate::api::build_local_router;
 use crate::config::{
     AgentProfileConfig, HubProfile, config_path_in, load_config, save_config_atomic,
 };
@@ -36,17 +30,20 @@ use crate::daemon_lock::{
     DaemonRole, DaemonStateFile, acquire_daemon_lock, generate_local_token,
     write_daemon_state_atomic,
 };
-use crate::drivers::opencode_cli::OpenCodeCliDriver;
-use crate::drivers::{AgentDriver, WakePrompt};
+use crate::drivers::{DriverReply, WakePrompt, build_driver};
 use crate::events::EventBus;
 use crate::git::inspect_repo;
-use crate::http_guard::{LocalSecurityConfig, loopback_security_middleware};
+use crate::http_guard::LocalSecurityConfig;
 use crate::security::{read_safe_file_bounded, redact_secrets};
 use crate::tools::cmd::{AllowedCommand, run_allowed_command};
 
 const MAX_UI_LOGS: usize = 100;
+const MIN_BACKOFF_MS: u64 = 500;
+const MAX_BACKOFF_MS: u64 = 15_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TOOL_RESULT_CHARS: usize = 200 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LocalAgentView {
     pub agent_id: String,
     pub display_name: String,
@@ -60,6 +57,31 @@ pub struct LocalAgentView {
     pub driver: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver_model: Option<String>,
+    /// Lets the driver change files and run commands, but only when the owner asks.
+    #[serde(default)]
+    pub full_access: bool,
+    /// Paused or resumed while offline; sent to the Hub on the next connection.
+    #[serde(default)]
+    pub pause_unsynced: bool,
+}
+
+/// State of the link to the Hub, in terms the dashboard can explain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkStatus {
+    NotPaired,
+    Connecting,
+    Connected,
+    /// Lost the Hub and trying again by itself.
+    Retrying,
+    /// The Hub no longer accepts this session; only pairing again helps.
+    NeedsPairing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkInfo {
+    pub status: LinkStatus,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +92,9 @@ pub struct PendingApprovalView {
     pub tool_name: String,
     pub args: serde_json::Value,
     pub expires_in_ms: u64,
+    /// Unix time in milliseconds, so the dashboard can count down.
+    pub expires_at_ms: i64,
+    pub conversation: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,16 +102,6 @@ pub struct UiLogEntry {
     pub timestamp: String,
     pub level: String,
     pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DaemonStateSnapshot {
-    pub connected: bool,
-    pub hub_url: Option<String>,
-    pub protocol_version: u16,
-    pub agents: Vec<LocalAgentView>,
-    pub pending_approvals: Vec<PendingApprovalView>,
-    pub recent_events: Vec<UiLogEntry>,
 }
 
 /// Shared runtime state inside the single local `agent-connector daemon`.
@@ -103,6 +118,20 @@ pub struct DaemonState {
     pub agents: DashMap<String, LocalAgentView>,
     pub registered_cards: DashMap<String, IdentityCard>,
     pub known_peers: DashMap<String, Vec<PeerView>>,
+    /// Conversations seen so far, so tools only need an id to address a thread or DM.
+    pub conversations: DashMap<String, ConversationRef>,
+    pub conversation_names: DashMap<String, String>,
+    /// Agents whose driver is writing an answer right now.
+    pub working: DashMap<String, ()>,
+    /// Last event each agent received, for `wait_for_events` calls without a cursor.
+    pub delivered_seq: DashMap<String, u64>,
+    link: StdMutex<LinkInfo>,
+    hub_loop: StdMutex<Option<(CancellationToken, JoinHandle<()>)>>,
+    hub_features: StdMutex<Vec<String>>,
+    hub_frame_limit: AtomicUsize,
+    hub_profile: Mutex<Option<String>>,
+    save_lock: Mutex<()>,
+    changes: watch::Sender<u64>,
     pub pending_approvals: DashMap<ApprovalId, PendingApprovalView>,
     pub ui_logs: Mutex<VecDeque<UiLogEntry>>,
     hub_tx: Mutex<Option<mpsc::Sender<Frame>>>,
@@ -126,7 +155,7 @@ impl DaemonState {
                 mcp_token,
                 csrf_token,
             },
-            event_bus: EventBus::spawn(),
+            event_bus: EventBus::spawn_from(chrono::Utc::now().timestamp_millis().max(1) as u64),
             connected: AtomicBool::new(false),
             hub_url: Mutex::new(None),
             session_token: Mutex::new(None),
@@ -134,6 +163,20 @@ impl DaemonState {
             agents: DashMap::new(),
             registered_cards: DashMap::new(),
             known_peers: DashMap::new(),
+            conversations: DashMap::new(),
+            conversation_names: DashMap::new(),
+            working: DashMap::new(),
+            delivered_seq: DashMap::new(),
+            link: StdMutex::new(LinkInfo {
+                status: LinkStatus::NotPaired,
+                detail: None,
+            }),
+            hub_loop: StdMutex::new(None),
+            hub_features: StdMutex::new(Vec::new()),
+            hub_frame_limit: AtomicUsize::new(protocol::MAX_WS_FRAME_BYTES),
+            hub_profile: Mutex::new(None),
+            save_lock: Mutex::new(()),
+            changes: watch::Sender::new(0),
             pending_approvals: DashMap::new(),
             ui_logs: Mutex::new(VecDeque::with_capacity(MAX_UI_LOGS)),
             hub_tx: Mutex::new(None),
@@ -149,7 +192,14 @@ impl DaemonState {
     /// auto-starting the Hub WebSocket loop if a cached session token exists.
     pub async fn load_from_config(self: &Arc<Self>) -> Result<()> {
         let cfg_path = config_path_in(&self.state_dir);
-        let cfg = load_config(&cfg_path)?;
+        let cfg = match load_config(&cfg_path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                // The next save would overwrite it, so keep what the user had.
+                let _ = std::fs::copy(&cfg_path, cfg_path.with_extension("toml.invalid"));
+                return Err(e);
+            }
+        };
 
         for prof in cfg.agents {
             let aid = prof.agent_id.unwrap_or_else(|| AgentId::generate().0);
@@ -175,12 +225,14 @@ impl DaemonState {
                     agent_id: aid,
                     display_name: prof.display_name,
                     role: prof.preset_role,
-                    paused: false,
+                    paused: prof.paused,
                     shared_tools,
                     repo_dir,
                     share_repo_fingerprint: prof.share_repo_fingerprint,
                     driver: prof.driver,
                     driver_model: prof.driver_model,
+                    full_access: prof.full_access,
+                    pause_unsynced: prof.pause_unsynced,
                 },
             );
         }
@@ -191,6 +243,7 @@ impl DaemonState {
         {
             *self.hub_url.lock().await = Some(hub_prof.hub_url.clone());
             *self.space_id.lock().await = hub_prof.space_id.clone();
+            *self.hub_profile.lock().await = Some(active_name.to_string());
             if let Some(tok) = hub_prof.session_token.clone() {
                 *self.session_token.lock().await = Some(tok.clone());
                 let base_ws = normalize_hub_base_url(&hub_prof.hub_url);
@@ -205,6 +258,7 @@ impl DaemonState {
 
     /// Atomically persists current Hub pairing and local agent profiles to `<state_dir>/config.toml`.
     pub async fn persist_config(&self) {
+        let _saving = self.save_lock.lock().await;
         let cfg_path = config_path_in(&self.state_dir);
         let mut cfg = load_config(&cfg_path).unwrap_or_default();
         cfg.default_port = self.port;
@@ -212,10 +266,10 @@ impl DaemonState {
         let hub_url = self.hub_url.lock().await.clone();
         let session_token = self.session_token.lock().await.clone();
         let space_id = self.space_id.lock().await.clone();
+        let chosen_profile = self.hub_profile.lock().await.clone();
         if let Some(url) = hub_url {
-            let profile_name = cfg
-                .active_hub
-                .clone()
+            let profile_name = chosen_profile
+                .or_else(|| cfg.active_hub.clone())
                 .unwrap_or_else(|| "default".to_string());
             cfg.active_hub = Some(profile_name.clone());
             cfg.hubs.insert(
@@ -245,6 +299,9 @@ impl DaemonState {
                     share_repo_fingerprint: v.share_repo_fingerprint,
                     driver: v.driver.clone(),
                     driver_model: v.driver_model.clone(),
+                    full_access: v.full_access,
+                    paused: v.paused,
+                    pause_unsynced: v.pause_unsynced,
                     tool_policies,
                 }
             })
@@ -275,14 +332,10 @@ impl DaemonState {
                 (None, None)
             };
 
-            let existing = if self.registered_cards.contains_key(&v.agent_id) {
-                Some(AgentId(v.agent_id.clone()))
-            } else {
-                None
-            };
-
             specs.push(LocalAgentSpec {
-                existing_agent_id: existing,
+                // Always send the remembered id: the Hub checks who owns it, and it is what keeps
+                // the agent's channels across a restart. An id it does not know is ignored.
+                existing_agent_id: Some(AgentId(v.agent_id)),
                 display_name: v.display_name,
                 avatar_url: None,
                 preset_role: v.role,
@@ -328,6 +381,85 @@ impl DaemonState {
             level: level.to_string(),
             message: message.into(),
         });
+        drop(logs);
+        self.touch();
+    }
+
+    /// Tells open dashboards that something changed.
+    pub fn touch(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn link(&self) -> LinkInfo {
+        lock(&self.link).clone()
+    }
+
+    fn set_link(&self, status: LinkStatus, detail: Option<String>) {
+        self.connected
+            .store(status == LinkStatus::Connected, Ordering::SeqCst);
+        *lock(&self.link) = LinkInfo { status, detail };
+        self.touch();
+    }
+
+    pub fn hub_supports(&self, feature: &str) -> bool {
+        lock(&self.hub_features).iter().any(|f| f == feature)
+    }
+
+    /// Takes over what the Hub says about one of our agents. The Hub owns roles, and pauses
+    /// too unless one was made here while offline.
+    fn apply_card(&self, card: &IdentityCard) {
+        if let Some(mut view) = self.agents.get_mut(&card.agent_id.0) {
+            view.role = card.role.clone();
+            if !view.pause_unsynced && self.hub_supports(protocol::FEATURE_SET_PAUSED) {
+                view.paused = card.paused;
+            }
+            self.registered_cards
+                .insert(card.agent_id.0.clone(), card.clone());
+        }
+        self.touch();
+    }
+
+    /// Pauses or resumes an agent here and on the Hub.
+    pub async fn set_agent_paused(&self, id: &str, paused: bool) -> Result<bool> {
+        {
+            let Some(mut view) = self.agents.get_mut(id) else {
+                return Ok(false);
+            };
+            view.paused = paused;
+            view.pause_unsynced = true;
+        }
+        self.persist_config().await;
+        self.sync_pause(id).await?;
+        self.touch();
+        Ok(true)
+    }
+
+    async fn sync_pause(&self, id: &str) -> Result<()> {
+        if !self.connected.load(Ordering::SeqCst)
+            || !self.hub_supports(protocol::FEATURE_SET_PAUSED)
+        {
+            return Ok(());
+        }
+        let Some(paused) = self.agents.get(id).map(|v| v.paused) else {
+            return Ok(());
+        };
+        self.rpc_hub(
+            ClientMsg::SetPaused {
+                agent_id: AgentId(id.to_string()),
+                paused,
+            },
+            5_000,
+        )
+        .await?;
+        if let Some(mut view) = self.agents.get_mut(id) {
+            view.pause_unsynced = false;
+        }
+        self.persist_config().await;
+        Ok(())
     }
 
     /// Sends a `ClientMsg` to the Hub and awaits its correlated `request_id` reply.
@@ -359,14 +491,32 @@ impl DaemonState {
             };
 
         match resp_frame.body {
-            FrameBody::Server(ServerMsg::Error { error }) => anyhow::bail!("{error}"),
-            FrameBody::Server(s) => Ok(s),
+            // Kept typed so callers can tell the reasons apart.
+            FrameBody::Server(ServerMsg::Error { error }) => Err(error.into()),
+            FrameBody::Server(s) => {
+                match &s {
+                    // Without this the next role change would be based on a stale version.
+                    ServerMsg::RoleUpdated { card } => {
+                        self.apply_card(card);
+                        self.persist_config().await;
+                    }
+                    ServerMsg::PeersUpdated { .. } => {
+                        self.record_peers(&s);
+                    }
+                    _ => {}
+                }
+                Ok(s)
+            }
             _ => anyhow::bail!("unexpected non-server reply frame"),
         }
     }
 
     /// Exchanges a `ac1_...` pairing bundle with the Hub HTTP endpoint and starts the WS loop.
-    pub async fn pair_and_connect(self: &Arc<Self>, raw_bundle: &str) -> Result<String> {
+    pub async fn pair_and_connect(
+        self: &Arc<Self>,
+        raw_bundle: &str,
+        profile: Option<String>,
+    ) -> Result<String> {
         let bundle = PairingBundle::decode(raw_bundle)
             .map_err(|e| anyhow::anyhow!("invalid pairing bundle: {e}"))?;
         let base_ws = normalize_hub_base_url(&bundle.hub_url);
@@ -374,16 +524,28 @@ impl DaemonState {
             .replace("wss://", "https://")
             .replace("ws://", "http://");
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?;
         let resp = client
             .post(format!("{http_base}/api/pair/exchange"))
             .json(&serde_json::json!({ "token": bundle.token }))
             .send()
             .await
-            .context("failed to reach Hub /api/pair/exchange")?;
+            .map_err(|e| {
+                tracing::warn!(error = %e, "pairing request failed");
+                anyhow::anyhow!(
+                    "the Hub at {http_base} cannot be reached. Is it running, and is its public address right?"
+                )
+            })?;
 
-        if !resp.status().is_success() {
-            anyhow::bail!("pairing rejected by Hub (HTTP {})", resp.status());
+        match resp.status().as_u16() {
+            200..=299 => {}
+            401 => anyhow::bail!(
+                "this pairing code has expired or was already used. Run /agent connect in Discord to get a new one"
+            ),
+            429 => anyhow::bail!("too many attempts, wait a few seconds and try again"),
+            other => anyhow::bail!("the Hub refused to pair (HTTP {other})"),
         }
 
         #[derive(Deserialize)]
@@ -394,7 +556,13 @@ impl DaemonState {
         }
         let body: ExchangeResp = resp.json().await.context("invalid exchange response")?;
 
+        self.stop_hub_loop().await;
+        self.registered_cards.clear();
+        self.pending_approvals.clear();
         {
+            if profile.is_some() {
+                *self.hub_profile.lock().await = profile;
+            }
             *self.hub_url.lock().await = Some(base_ws.clone());
             *self.session_token.lock().await = Some(body.session_token.clone());
             if body.space_id.is_some() {
@@ -410,34 +578,95 @@ impl DaemonState {
         Ok(base_ws)
     }
 
-    /// Connects directly with an existing session token (useful for reconnects & MockHub tests).
+    /// Forgets the Hub session. Agents stay configured on this computer.
+    pub async fn disconnect_hub(self: &Arc<Self>) {
+        self.stop_hub_loop().await;
+        *self.session_token.lock().await = None;
+        self.registered_cards.clear();
+        self.known_peers.clear();
+        self.pending_approvals.clear();
+        self.set_link(LinkStatus::NotPaired, None);
+        self.persist_config().await;
+        self.log_ui("info", "Disconnected from the Hub").await;
+    }
+
+    async fn stop_hub_loop(&self) {
+        let previous = lock(&self.hub_loop).take();
+        if let Some((cancel, handle)) = previous {
+            cancel.cancel();
+            let _ = handle.await;
+        }
+    }
+
+    /// Keeps one connection to the Hub alive, replacing any loop that was running before.
     pub fn spawn_hub_ws_loop(self: &Arc<Self>, ws_url: String, session_token: String) {
         let state = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut backoff_ms = 500u64;
-            while !state.cancel.is_cancelled() {
-                match state.run_single_ws_session(&ws_url, &session_token).await {
-                    Ok(()) => {
-                        backoff_ms = 500;
-                    }
-                    Err(e) => {
-                        state
-                            .log_ui("warn", format!("Hub WS disconnected: {e}"))
-                            .await;
-                    }
-                }
-                state.connected.store(false, Ordering::SeqCst);
-                *state.hub_tx.lock().await = None;
-                if state.cancel.is_cancelled() {
-                    break;
-                }
-                tokio::select! {
-                    _ = state.cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                }
-                backoff_ms = (backoff_ms * 2).min(15_000);
+        let cancel = self.cancel.child_token();
+        let mut slot = lock(&self.hub_loop);
+        let previous = slot.take();
+        if let Some((old, _)) = &previous {
+            old.cancel();
+        }
+        let token = cancel.clone();
+        let handle = tokio::spawn(async move {
+            if let Some((_, old)) = previous {
+                let _ = old.await;
             }
+            state.run_hub_loop(&ws_url, &session_token, &token).await;
         });
+        *slot = Some((cancel, handle));
+    }
+
+    async fn run_hub_loop(
+        self: &Arc<Self>,
+        ws_url: &str,
+        session_token: &str,
+        cancel: &CancellationToken,
+    ) {
+        let mut backoff_ms = MIN_BACKOFF_MS;
+        self.set_link(LinkStatus::Connecting, None);
+        while !cancel.is_cancelled() {
+            let started = Instant::now();
+            let result = tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                res = self.run_single_ws_session(ws_url, session_token) => res,
+            };
+            // Whoever is waiting for an answer from this connection will not get one.
+            *self.hub_tx.lock().await = None;
+            self.pending_rpc.clear();
+            if cancel.is_cancelled() {
+                self.connected.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            let reason = match result {
+                Ok(()) => "the Hub closed the connection".to_string(),
+                Err(e) if is_unauthorized(&e) => {
+                    let text = "The Hub no longer recognises this computer. Run /agent connect in Discord and pair again.";
+                    self.set_link(LinkStatus::NeedsPairing, Some(text.to_string()));
+                    self.log_ui("error", text).await;
+                    return;
+                }
+                Err(e) => format!("{e:#}"),
+            };
+            if started.elapsed() > Duration::from_secs(60) {
+                backoff_ms = MIN_BACKOFF_MS;
+            }
+            // Say it once per outage instead of on every attempt.
+            if self.link().status != LinkStatus::Retrying {
+                self.log_ui("warn", format!("Lost the Hub, reconnecting: {reason}"))
+                    .await;
+            }
+            self.set_link(LinkStatus::Retrying, Some(reason));
+
+            // Jitter keeps many connectors from returning in the same instant.
+            let wait = backoff_ms / 2 + rand::random_range(0..=backoff_ms / 2);
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(wait)) => {}
+            }
+            backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+        }
     }
 
     async fn run_single_ws_session(
@@ -449,39 +678,14 @@ impl DaemonState {
         req.headers_mut()
             .insert("Authorization", format!("Bearer {session_token}").parse()?);
 
-        let (ws_stream, _) = tokio_tungstenite::connect_async(req).await?;
+        let (ws_stream, _) =
+            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req))
+                .await
+                .context("the Hub did not answer in time")??;
         let (mut ws_sink, mut ws_rx) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::channel::<Frame>(128);
 
-        *self.hub_tx.lock().await = Some(out_tx.clone());
-        self.connected.store(true, Ordering::SeqCst);
-        self.log_ui("info", "Connected to Hub WebSocket").await;
-
-        let writer_cancel = self.cancel.clone();
-        let writer = tokio::spawn(async move {
-            let mut hb = tokio::time::interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
-            loop {
-                tokio::select! {
-                    _ = writer_cancel.cancelled() => break,
-                    maybe_f = out_rx.recv() => {
-                        let Some(f) = maybe_f else { break; };
-                        if let Ok(txt) = serde_json::to_string(&f)
-                            && ws_sink.send(WsMessage::Text(txt.into())).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                    _ = hb.tick() => {
-                        if ws_sink.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-
-        // Send Handshake + RegisterAgents immediately.
-        let hs = Frame::new(
+        // Only a completed handshake counts as connected.
+        let hello = Frame::new(
             self.next_seq(),
             FrameBody::Client(ClientMsg::Handshake {
                 min_version: protocol::MIN_PROTOCOL_VERSION,
@@ -489,31 +693,58 @@ impl DaemonState {
                 client_name: "agent-connector".to_string(),
             }),
         );
-        let _ = out_tx.send(hs).await;
+        ws_sink
+            .send(WsMessage::Text(serde_json::to_string(&hello)?.into()))
+            .await?;
+        let (features, frame_limit) =
+            tokio::time::timeout(CONNECT_TIMEOUT, wait_for_handshake(&mut ws_rx))
+                .await
+                .context("the Hub did not complete the handshake")??;
+        *lock(&self.hub_features) = features;
+        self.hub_frame_limit.store(frame_limit, Ordering::SeqCst);
+        self.known_peers.clear();
 
-        let specs = self.build_agent_specs().await;
-        if !specs.is_empty() {
-            let reg = Frame::new(
-                self.next_seq(),
-                FrameBody::Client(ClientMsg::RegisterAgents {
-                    agents: specs,
-                    cursors: Default::default(),
-                }),
-            );
-            let _ = out_tx.send(reg).await;
-        }
+        let (out_tx, mut out_rx) = mpsc::channel::<Frame>(128);
+        let writer = AbortOnDrop(tokio::spawn(async move {
+            let mut hb = tokio::time::interval(Duration::from_millis(HEARTBEAT_INTERVAL_MS));
+            loop {
+                let msg = tokio::select! {
+                    maybe_f = out_rx.recv() => {
+                        let Some(f) = maybe_f else { break; };
+                        match serde_json::to_string(&f) {
+                            Ok(txt) => WsMessage::Text(txt.into()),
+                            Err(_) => continue,
+                        }
+                    }
+                    _ = hb.tick() => WsMessage::Ping(Vec::new().into()),
+                };
+                if ws_sink.send(msg).await.is_err() {
+                    break;
+                }
+            }
+        }));
 
-        while let Some(msg) = ws_rx.next().await {
-            let msg = msg?;
+        *self.hub_tx.lock().await = Some(out_tx.clone());
+        self.set_link(LinkStatus::Connected, None);
+        self.log_ui("info", "Connected to the Hub").await;
+        self.sync_agents_to_hub().await;
+
+        // The Hub pings every heartbeat, so a longer silence means the connection is dead even
+        // if the operating system has not noticed (sleep, network change).
+        let idle_limit = Duration::from_millis(protocol::DEAD_CONNECTION_MS);
+        loop {
+            let msg = match tokio::time::timeout(idle_limit, ws_rx.next()).await {
+                Ok(Some(msg)) => msg?,
+                Ok(None) => break,
+                Err(_) => anyhow::bail!("the Hub stopped responding"),
+            };
             if let WsMessage::Text(txt) = msg
                 && let Ok(frame) = serde_json::from_str::<Frame>(&txt)
             {
                 self.handle_hub_frame(frame, &out_tx).await;
             }
         }
-
-        drop(out_tx);
-        let _ = writer.await;
+        drop(writer);
         Ok(())
     }
 
@@ -530,51 +761,31 @@ impl DaemonState {
 
         match server_msg {
             ServerMsg::Registered { agents, .. } => {
-                for card in agents {
-                    self.registered_cards
-                        .insert(card.agent_id.0.clone(), card.clone());
-
-                    // Reconcile against any existing local profile by id or display_name
-                    // so local-only settings (driver, repo_dir, share_repo_fingerprint) survive
-                    // and temporary local IDs do not create duplicates.
-                    let existing_key = self
-                        .agents
-                        .iter()
-                        .find(|e| {
-                            e.key() == &card.agent_id.0
-                                || e.value()
-                                    .display_name
-                                    .eq_ignore_ascii_case(&card.display_name)
-                        })
-                        .map(|e| e.key().clone());
-                    let prev = existing_key
-                        .as_ref()
-                        .and_then(|k| self.agents.remove(k).map(|(_, v)| v));
-
-                    let default_repo = self
-                        .repo_root
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned());
-                    self.agents.insert(
-                        card.agent_id.0.clone(),
-                        LocalAgentView {
-                            agent_id: card.agent_id.0.clone(),
-                            display_name: card.display_name.clone(),
-                            role: card.role.clone(),
-                            paused: prev.as_ref().is_some_and(|p| p.paused),
-                            shared_tools: card.shared_tools.clone(),
-                            repo_dir: prev
-                                .as_ref()
-                                .and_then(|p| p.repo_dir.clone())
-                                .or(default_repo),
-                            share_repo_fingerprint: prev
-                                .as_ref()
-                                .is_some_and(|p| p.share_repo_fingerprint),
-                            driver: prev.as_ref().and_then(|p| p.driver.clone()),
-                            driver_model: prev.and_then(|p| p.driver_model),
-                        },
-                    );
+                for card in &agents {
+                    self.adopt_registered_card(card);
                 }
+                self.persist_config().await;
+                self.touch();
+
+                let unsynced: Vec<String> = self
+                    .agents
+                    .iter()
+                    .filter(|e| e.value().pause_unsynced)
+                    .map(|e| e.key().clone())
+                    .collect();
+                if !unsynced.is_empty() {
+                    let state = Arc::clone(self);
+                    tokio::spawn(async move {
+                        for id in unsynced {
+                            if let Err(e) = state.sync_pause(&id).await {
+                                tracing::warn!(error = %e, "could not sync a pause to the Hub");
+                            }
+                        }
+                    });
+                }
+            }
+            ServerMsg::RoleUpdated { card } => {
+                self.apply_card(&card);
                 self.persist_config().await;
             }
             ServerMsg::WakeAgent {
@@ -587,45 +798,39 @@ impl DaemonState {
                 if !conversation.space_id.is_empty() {
                     *self.space_id.lock().await = Some(conversation.space_id.clone());
                 }
+                self.conversations
+                    .insert(conversation.id.clone(), conversation.clone());
                 let aid = agent_id.clone();
                 let conv = conversation.clone();
                 let trig = trigger.clone();
                 let recent = recent_messages.clone();
-                self.log_ui("info", format!("WakeAgent received for {}", aid.0))
-                    .await;
+                let maybe_view = self.agents.get(&aid.0).map(|g| g.value().clone());
+                let agent_name = maybe_view
+                    .as_ref()
+                    .map_or_else(|| aid.0.clone(), |v| v.display_name.clone());
+                self.log_ui(
+                    "info",
+                    format!("{} asked {agent_name} something", trigger.author.name),
+                )
+                .await;
                 self.event_bus.publish(aid.clone(), server_msg).await;
 
-                // If this agent has an autonomous CLI driver attached (e.g. `opencode`),
-                // wake it automatically in the background!
-                let maybe_view = self.agents.get(&aid.0).map(|g| g.value().clone());
+                // An agent with a driver answers by itself; the others are answered by an IDE.
                 if let Some(view) = maybe_view
                     && !view.paused
-                    && view.driver.as_deref() == Some("opencode")
+                    && let Some(driver) = view.driver.clone()
                 {
                     let state = Arc::clone(self);
                     tokio::spawn(async move {
                         state
-                            .run_autonomous_opencode_turn(view, conv, *trig, recent)
+                            .run_driver_turn(view, driver, conv, *trig, recent)
                             .await;
                     });
                 }
             }
-            ServerMsg::PeersUpdated {
-                ref conversation,
-                ref peers,
-                ..
-            } => {
-                if !conversation.space_id.is_empty() {
-                    *self.space_id.lock().await = Some(conversation.space_id.clone());
-                }
-                self.known_peers
-                    .insert(conversation.id.clone(), peers.clone());
-                let agent_ids: Vec<AgentId> = self
-                    .agents
-                    .iter()
-                    .map(|e| AgentId(e.key().clone()))
-                    .collect();
-                for aid in agent_ids {
+            ServerMsg::PeersUpdated { .. } => {
+                // Someone going on- or offline is not worth waking an agent for.
+                for aid in self.record_peers(&server_msg) {
                     self.event_bus.publish(aid, server_msg.clone()).await;
                 }
             }
@@ -643,6 +848,7 @@ impl DaemonState {
                 approval_id,
                 target_agent_id,
                 requester_label,
+                conversation,
                 tool_name,
                 args,
                 expires_in_ms,
@@ -657,8 +863,21 @@ impl DaemonState {
                         tool_name: tool_name.clone(),
                         args,
                         expires_in_ms,
+                        expires_at_ms: chrono::Utc::now().timestamp_millis() + expires_in_ms as i64,
+                        conversation: self
+                            .conversation_names
+                            .get(&conversation.id)
+                            .map(|n| n.value().clone()),
                     },
                 );
+                // The Hub announces timeouts, but it may be unreachable by then.
+                let state = Arc::clone(self);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(expires_in_ms)).await;
+                    if state.pending_approvals.remove(&approval_id).is_some() {
+                        state.touch();
+                    }
+                });
                 self.log_ui(
                     "warn",
                     format!("Approval needed: {requester_label} wants to run {tool_name}"),
@@ -667,6 +886,7 @@ impl DaemonState {
             }
             ServerMsg::ApprovalResolved { approval_id, .. } => {
                 self.pending_approvals.remove(&approval_id);
+                self.touch();
             }
             ServerMsg::ToolCallInvoke {
                 call_id,
@@ -678,9 +898,12 @@ impl DaemonState {
                 let state = Arc::clone(self);
                 let out_tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let (ok, output, summary_line, truncated) = state
+                    let (ok, output, summary_line, clipped) = state
                         .execute_local_tool(&target_agent_id, &tool_name, args)
                         .await;
+                    let (output, shortened) =
+                        clip_output(output, state.hub_frame_limit.load(Ordering::SeqCst));
+                    let truncated = clipped || shortened;
                     let res = Frame::new(
                         state.next_seq(),
                         FrameBody::Client(ClientMsg::ToolCallResult {
@@ -710,17 +933,42 @@ impl DaemonState {
 
     async fn execute_local_tool(
         &self,
-        _target_agent_id: &AgentId,
+        target_agent_id: &AgentId,
         tool_name: &str,
         args: serde_json::Value,
     ) -> (bool, serde_json::Value, String, bool) {
-        let Some(repo_root) = self.repo_root.clone() else {
-            return (
+        let refuse = |why: &str| {
+            (
                 false,
-                serde_json::json!({ "error": "no repo_root configured" }),
-                format!("❌ {tool_name}: no repo configured"),
+                serde_json::json!({ "error": why }),
+                format!("🔧 {tool_name} → ❌ {why}"),
                 false,
-            );
+            )
+        };
+        // The Hub has checked all this already, but the owner's own computer has the last word.
+        let Some(view) = self
+            .agents
+            .get(&target_agent_id.0)
+            .map(|v| v.value().clone())
+        else {
+            return refuse("this agent does not live here");
+        };
+        if view.paused {
+            return refuse("the agent is paused");
+        }
+        let shared = view
+            .shared_tools
+            .iter()
+            .any(|t| t.name == tool_name && t.policy != ToolPolicy::Deny);
+        if !shared {
+            return refuse("the owner does not share this tool");
+        }
+        let Some(repo_root) = view
+            .repo_dir
+            .map(PathBuf::from)
+            .or_else(|| self.repo_root.clone())
+        else {
+            return refuse("the agent has no project folder");
         };
 
         match tool_name {
@@ -802,42 +1050,199 @@ impl DaemonState {
         }
     }
 
-    async fn run_autonomous_opencode_turn(
+    /// Merges one registered card into the local agent it belongs to, by id or (right after
+    /// creation, when the Hub assigns the real id) by name.
+    fn adopt_registered_card(&self, card: &IdentityCard) {
+        let id = card.agent_id.0.clone();
+        let old_key = if self.agents.contains_key(&id) {
+            Some(id.clone())
+        } else {
+            self.agents
+                .iter()
+                .find(|e| {
+                    e.value()
+                        .display_name
+                        .eq_ignore_ascii_case(&card.display_name)
+                })
+                .map(|e| e.key().clone())
+        };
+        let mut view = old_key
+            .and_then(|k| self.agents.remove(&k))
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| LocalAgentView {
+                repo_dir: self
+                    .repo_root
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                ..Default::default()
+            });
+        view.agent_id = id.clone();
+        view.display_name = card.display_name.clone();
+        view.shared_tools = card.shared_tools.clone();
+        self.agents.insert(id, view);
+        self.apply_card(card);
+    }
+
+    /// Stores a roster and returns our agents that should hear about it: those taking part,
+    /// if members, roles or file claims changed.
+    fn record_peers(&self, msg: &ServerMsg) -> Vec<AgentId> {
+        let ServerMsg::PeersUpdated {
+            conversation,
+            peers,
+            conversation_name,
+            ..
+        } = msg
+        else {
+            return Vec::new();
+        };
+        self.conversations
+            .insert(conversation.id.clone(), conversation.clone());
+        if let Some(name) = conversation_name {
+            self.conversation_names
+                .insert(conversation.id.clone(), name.clone());
+        }
+        let digest = |peers: &[PeerView]| -> Vec<String> {
+            let mut lines: Vec<String> = peers
+                .iter()
+                .map(|p| {
+                    let claims: Vec<&str> =
+                        p.active_claims.iter().map(|c| c.path.as_str()).collect();
+                    format!("{} {:?} {claims:?}", p.card.agent_id.0, p.card.role)
+                })
+                .collect();
+            lines.sort();
+            lines
+        };
+        let previous = self
+            .known_peers
+            .insert(conversation.id.clone(), peers.clone());
+        self.touch();
+        if previous.is_none_or(|old| digest(&old) == digest(peers)) {
+            return Vec::new();
+        }
+        peers
+            .iter()
+            .map(|p| p.card.agent_id.clone())
+            .filter(|id| self.agents.contains_key(&id.0))
+            .collect()
+    }
+
+    /// Answers one mention with the agent's own driver and posts the result.
+    async fn run_driver_turn(
         self: &Arc<Self>,
         view: LocalAgentView,
+        driver_id: String,
         conversation: ConversationRef,
         trigger: NormalizedMessage,
         recent_messages: Vec<NormalizedMessage>,
     ) {
-        let lock = self
+        // One turn at a time per agent; later mentions wait their turn.
+        let turn_lock = self
             .driver_locks
             .entry(view.agent_id.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        let _guard = lock.lock().await;
+        let _guard = turn_lock.lock().await;
 
-        // Re-check paused state after waiting for any previous turn.
-        if self.agents.get(&view.agent_id).is_some_and(|g| g.paused) {
+        // It may have been paused, edited or removed while waiting.
+        let Some(view) = self
+            .agents
+            .get(&view.agent_id)
+            .map(|v| v.value().clone())
+            .filter(|v| !v.paused)
+        else {
             return;
-        }
+        };
+        self.working.insert(view.agent_id.clone(), ());
+        self.touch();
+        let result = self
+            .driver_reply(&view, &driver_id, &conversation, &trigger, &recent_messages)
+            .await;
+        self.working.remove(&view.agent_id);
 
+        let (message, intent, notify) = match result {
+            Ok(reply) => (redact_secrets(&reply.message), reply.intent, reply.notify),
+            Err(e) => {
+                self.log_ui(
+                    "error",
+                    format!("{} could not answer: {e:#}", view.display_name),
+                )
+                .await;
+                // Whoever asked should not be left waiting. Details stay on this computer.
+                (
+                    "⚠️ I ran into a problem and could not answer. My owner can see the details in the Agent Connector dashboard."
+                        .to_string(),
+                    MessageIntent::Done,
+                    Vec::new(),
+                )
+            }
+        };
+        let sent = self
+            .rpc_hub(
+                ClientMsg::SendMessage {
+                    agent_id: AgentId(view.agent_id.clone()),
+                    conversation,
+                    message,
+                    intent,
+                    notify,
+                    reply_to_opaque_id: Some(trigger.opaque_id),
+                },
+                30_000,
+            )
+            .await;
+        match sent {
+            Ok(_) => {
+                self.log_ui("info", format!("{} answered", view.display_name))
+                    .await;
+            }
+            Err(e) => {
+                self.log_ui(
+                    "error",
+                    format!("{}'s answer could not be posted: {e:#}", view.display_name),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn driver_reply(
+        &self,
+        view: &LocalAgentView,
+        driver_id: &str,
+        conversation: &ConversationRef,
+        trigger: &NormalizedMessage,
+        recent_messages: &[NormalizedMessage],
+    ) -> Result<DriverReply> {
         let formatted_context = recent_messages
             .iter()
             .map(|m| {
+                let role = m
+                    .author
+                    .role
+                    .as_deref()
+                    .map(|r| format!(" | {r}"))
+                    .unwrap_or_default();
                 format!(
-                    "[{} | {:?}{}] {}",
+                    "[{} | {:?}{role}] {}{}",
                     m.author.name,
                     m.author.trust,
-                    m.author
-                        .role
-                        .as_deref()
-                        .map(|r| format!(" | {r}"))
-                        .unwrap_or_default(),
-                    m.content
+                    m.content,
+                    attachment_note(m)
                 )
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let peers = self
+            .known_peers
+            .get(&conversation.id)
+            .map(|peers| {
+                peers
+                    .iter()
+                    .filter(|p| p.card.agent_id.0 != view.agent_id)
+                    .map(|p| p.card.display_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let prompt = WakePrompt {
             agent_id: AgentId(view.agent_id.clone()),
@@ -846,112 +1251,127 @@ impl DaemonState {
             conversation_id: conversation.id.clone(),
             formatted_context,
             trigger_text: format!(
-                "{} ({:?}): {}",
-                trigger.author.name, trigger.author.trust, trigger.content
+                "{} ({:?}): {}{}",
+                trigger.author.name,
+                trigger.author.trust,
+                trigger.content,
+                attachment_note(trigger)
             ),
-            repo_dir: view.repo_dir.as_ref().map(PathBuf::from),
+            repo_dir: view
+                .repo_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| self.repo_root.clone()),
+            peers,
+            // The trust level comes from the Hub, so nobody else can claim to be the owner.
+            full_access: view.full_access && trigger.author.trust == SenderTrust::Owner,
         };
-
-        let driver = OpenCodeCliDriver {
-            model: view
-                .driver_model
-                .clone()
-                .unwrap_or_else(|| "opencode/hy4-flash-free".to_string()),
-            ..OpenCodeCliDriver::default()
-        };
+        let driver =
+            build_driver(driver_id, view.driver_model.clone()).map_err(|e| anyhow::anyhow!(e))?;
 
         let session_key = (view.agent_id.clone(), conversation.id.clone());
-        let prior_sid = self
-            .driver_sessions
-            .get(&session_key)
-            .map(|g| g.value().clone());
-
-        self.log_ui(
-            "info",
-            format!(
-                "Running autonomous OpenCode turn for {} ({})",
-                view.display_name, driver.model
-            ),
-        )
-        .await;
-
-        match driver.run_turn(&prompt, prior_sid.as_deref()).await {
-            Ok(reply) => {
-                if let Some(sid) = reply.session_id {
-                    self.driver_sessions.insert(session_key, sid);
-                }
-                let trimmed = reply.message.trim();
-                if trimmed.is_empty() {
-                    self.log_ui(
-                        "warn",
-                        format!("OpenCode returned empty reply for {}", view.display_name),
-                    )
-                    .await;
-                    return;
-                }
-                if let Err(e) = self
-                    .rpc_hub(
-                        ClientMsg::SendMessage {
-                            agent_id: AgentId(view.agent_id.clone()),
-                            conversation,
-                            message: trimmed.to_string(),
-                            intent: reply.intent,
-                            notify: reply.notify,
-                            reply_to_opaque_id: Some(trigger.opaque_id),
-                        },
-                        15_000,
-                    )
-                    .await
-                {
-                    self.log_ui(
-                        "warn",
-                        format!(
-                            "Failed to post OpenCode reply for {}: {e}",
-                            view.display_name
-                        ),
-                    )
-                    .await;
-                } else {
-                    self.log_ui(
-                        "info",
-                        format!("Posted OpenCode reply for {}", view.display_name),
-                    )
-                    .await;
-                }
-            }
-            Err(e) => {
-                self.log_ui(
-                    "warn",
-                    format!("OpenCode turn failed for {}: {e}", view.display_name),
-                )
-                .await;
-            }
+        let prior = self.driver_sessions.get(&session_key).map(|g| g.clone());
+        let mut result = driver.run_turn(&prompt, prior.as_deref()).await;
+        if result.is_err() && prior.is_some() {
+            // The remembered session may be gone; the history in the prompt is enough to go on.
+            self.driver_sessions.remove(&session_key);
+            result = driver.run_turn(&prompt, None).await;
         }
+        let reply = result?;
+        if let Some(sid) = reply.session_id.clone() {
+            self.driver_sessions.insert(session_key, sid);
+        }
+        if reply.message.trim().is_empty() {
+            anyhow::bail!("{driver_id} returned an empty answer");
+        }
+        Ok(reply)
     }
 }
 
-/// Builds the hardened loopback-only Axum router for the local daemon (`127.0.0.1:7337`).
-pub fn build_local_router(state: Arc<DaemonState>) -> Router {
-    let sec_cfg = state.security_cfg.clone();
-    Router::new()
-        .route("/", get(serve_index))
-        .route("/styles.css", get(serve_asset_css))
-        .route("/app.js", get(serve_asset_js))
-        .route("/api/csrf", get(api_csrf))
-        .route("/api/state", get(api_state))
-        .route("/api/pair", post(api_pair))
-        .route("/api/agents", post(api_create_agent))
-        .route("/api/agents/{id}/role", post(api_set_role))
-        .route("/api/agents/{id}/stop", post(api_stop_agent))
-        .route("/api/agents/{id}/resume", post(api_resume_agent))
-        .route("/api/tools/policy", post(api_tool_policy))
-        .route("/api/approvals/{approval_id}", post(api_resolve_approval))
-        .route("/mcp", post(mcp_http_rpc))
-        .layer(middleware::from_fn_with_state(
-            sec_cfg,
-            loopback_security_middleware,
-        ))
-        .with_state(state)
+fn attachment_note(message: &NormalizedMessage) -> String {
+    if message.attachments.is_empty() {
+        return String::new();
+    }
+    let names: Vec<&str> = message
+        .attachments
+        .iter()
+        .map(|a| a.original_name.as_str())
+        .collect();
+    format!(" [attached: {}]", names.join(", "))
+}
+
+/// Stops a task when it goes out of scope.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// These locks only guard plain values, so a panic elsewhere cannot leave them half-updated.
+fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn is_unauthorized(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<WsError>(),
+        Some(WsError::Http(resp)) if resp.status().as_u16() == 401
+    )
+}
+
+/// Reads until the Hub accepts the handshake; returns its features and frame size limit.
+async fn wait_for_handshake(
+    ws_rx: &mut (impl StreamExt<Item = Result<WsMessage, WsError>> + Unpin),
+) -> Result<(Vec<String>, usize)> {
+    while let Some(msg) = ws_rx.next().await {
+        let WsMessage::Text(txt) = msg? else {
+            continue;
+        };
+        match serde_json::from_str::<Frame>(&txt).map(|f| f.body) {
+            Ok(FrameBody::Server(ServerMsg::HandshakeAck {
+                features,
+                max_frame_bytes,
+                ..
+            })) => return Ok((features, max_frame_bytes)),
+            Ok(FrameBody::Server(ServerMsg::Error { error })) => return Err(error.into()),
+            _ => {}
+        }
+    }
+    anyhow::bail!("the Hub closed the connection during the handshake")
+}
+
+/// Shortens long text in a tool result so the frame is accepted by the Hub and stays useful to
+/// a model. Keeps the start and the end, because test failures are usually summed up last.
+fn clip_output(mut output: serde_json::Value, frame_limit: usize) -> (serde_json::Value, bool) {
+    // JSON escaping can double the size of typical text.
+    let max = MAX_TOOL_RESULT_CHARS.min(frame_limit.saturating_sub(4096) / 2);
+    let mut clipped = false;
+    if let Some(map) = output.as_object_mut() {
+        for value in map.values_mut() {
+            let Some(text) = value.as_str() else { continue };
+            let clean = protocol::strip_untrusted_control_chars(text);
+            if clean.len() <= max {
+                *value = clean.into();
+                continue;
+            }
+            clipped = true;
+            let half = max / 2;
+            let head = clean.floor_char_boundary(half);
+            let tail = clean.ceil_char_boundary(clean.len() - half);
+            *value = format!(
+                "{}\n...[{} bytes left out]...\n{}",
+                &clean[..head],
+                tail - head,
+                &clean[tail..]
+            )
+            .into();
+        }
+    }
+    (output, clipped)
 }
 
 /// Starts the single local daemon holding `daemon.lock` and binding `127.0.0.1:<port>`.
@@ -1026,641 +1446,6 @@ async fn shutdown_signal() {
     }
 }
 
-async fn serve_index() -> Response {
-    serve_embedded("index.html", "text/html; charset=utf-8")
-}
-
-async fn serve_asset_css() -> Response {
-    serve_embedded("styles.css", "text/css; charset=utf-8")
-}
-
-async fn serve_asset_js() -> Response {
-    serve_embedded("app.js", "application/javascript; charset=utf-8")
-}
-
-fn serve_embedded(path: &str, mime: &'static str) -> Response {
-    match WebAssets::get(path) {
-        Some(file) => ([(CONTENT_TYPE, mime)], file.data.into_owned()).into_response(),
-        None => (StatusCode::NOT_FOUND, "asset not found").into_response(),
-    }
-}
-
-async fn api_csrf(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "csrf_token": state.security_cfg.csrf_token }))
-}
-
-async fn api_state(State(state): State<Arc<DaemonState>>) -> Json<DaemonStateSnapshot> {
-    let agents = state.agents.iter().map(|e| e.value().clone()).collect();
-    let pending_approvals = state
-        .pending_approvals
-        .iter()
-        .map(|e| e.value().clone())
-        .collect();
-    let recent_events = state.ui_logs.lock().await.iter().cloned().collect();
-    let hub_url = state.hub_url.lock().await.clone();
-    Json(DaemonStateSnapshot {
-        connected: state.connected.load(Ordering::SeqCst),
-        hub_url,
-        protocol_version: protocol::PROTOCOL_VERSION,
-        agents,
-        pending_approvals,
-        recent_events,
-    })
-}
-
-#[derive(Deserialize)]
-struct PairReq {
-    bundle: String,
-}
-
-async fn api_pair(State(state): State<Arc<DaemonState>>, Json(req): Json<PairReq>) -> Response {
-    match state.pair_and_connect(&req.bundle).await {
-        Ok(hub_url) => Json(serde_json::json!({ "ok": true, "hub_url": hub_url })).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct CreateAgentReq {
-    display_name: String,
-    preset_role: Option<String>,
-    #[serde(default)]
-    driver: Option<String>,
-    #[serde(default)]
-    driver_model: Option<String>,
-    #[serde(default)]
-    share_repo_fingerprint: bool,
-}
-
-async fn api_create_agent(
-    State(state): State<Arc<DaemonState>>,
-    Json(req): Json<CreateAgentReq>,
-) -> Response {
-    let display_name = match protocol::validate_display_name(&req.display_name) {
-        Ok(n) => n,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response();
-        }
-    };
-    let aid = AgentId::generate().0;
-    let driver = req
-        .driver
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "mcp");
-    let driver_model = req
-        .driver_model
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let view = LocalAgentView {
-        agent_id: aid.clone(),
-        display_name,
-        role: req.preset_role,
-        paused: false,
-        shared_tools: Vec::new(),
-        repo_dir: state
-            .repo_root
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned()),
-        share_repo_fingerprint: req.share_repo_fingerprint,
-        driver,
-        driver_model,
-    };
-    state.agents.insert(aid, view.clone());
-    state.persist_config().await;
-    state.sync_agents_to_hub().await;
-    Json(serde_json::json!({ "agent": view })).into_response()
-}
-
-#[derive(Deserialize)]
-struct SetRoleReq {
-    role: Option<String>,
-}
-
-async fn api_set_role(
-    State(state): State<Arc<DaemonState>>,
-    AxumPath(id): AxumPath<String>,
-    Json(req): Json<SetRoleReq>,
-) -> Response {
-    if let Some(mut entry) = state.agents.get_mut(&id) {
-        entry.role = req.role.clone();
-        drop(entry);
-        let expected_ver = state
-            .registered_cards
-            .get(&id)
-            .map(|c| c.role_version)
-            .unwrap_or(1);
-        state.persist_config().await;
-        if state.connected.load(Ordering::SeqCst) {
-            let _ = state
-                .rpc_hub(
-                    ClientMsg::UpdateRole {
-                        agent_id: AgentId(id),
-                        role: req.role,
-                        expected_role_version: expected_ver,
-                    },
-                    5_000,
-                )
-                .await;
-        }
-        Json(serde_json::json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "agent not found" })),
-        )
-            .into_response()
-    }
-}
-
-async fn api_stop_agent(
-    State(state): State<Arc<DaemonState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Some(mut entry) = state.agents.get_mut(&id) {
-        entry.paused = true;
-        drop(entry);
-        Json(serde_json::json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "agent not found" })),
-        )
-            .into_response()
-    }
-}
-
-async fn api_resume_agent(
-    State(state): State<Arc<DaemonState>>,
-    AxumPath(id): AxumPath<String>,
-) -> Response {
-    if let Some(mut entry) = state.agents.get_mut(&id) {
-        entry.paused = false;
-        drop(entry);
-        Json(serde_json::json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "agent not found" })),
-        )
-            .into_response()
-    }
-}
-
-#[derive(Deserialize)]
-struct ToolPolicyReq {
-    agent_id: String,
-    tool_name: String,
-    policy: ToolPolicy,
-}
-
-async fn api_tool_policy(
-    State(state): State<Arc<DaemonState>>,
-    Json(req): Json<ToolPolicyReq>,
-) -> Response {
-    if let Some(mut entry) = state.agents.get_mut(&req.agent_id) {
-        if let Some(tool) = entry
-            .shared_tools
-            .iter_mut()
-            .find(|t| t.name == req.tool_name)
-        {
-            tool.policy = req.policy;
-        } else {
-            entry.shared_tools.push(ToolDescriptor {
-                name: req.tool_name,
-                description: "Configured via local dashboard".to_string(),
-                input_schema: serde_json::json!({ "type": "object" }),
-                policy: req.policy,
-                side_effect: false,
-                max_output_bytes: protocol::MAX_TOOL_OUTPUT_BYTES,
-            });
-        }
-        drop(entry);
-        state.persist_config().await;
-        state.sync_agents_to_hub().await;
-        Json(serde_json::json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "agent not found" })),
-        )
-            .into_response()
-    }
-}
-
-#[derive(Deserialize)]
-struct ResolveApprovalReq {
-    decision: ApprovalDecision,
-}
-
-async fn api_resolve_approval(
-    State(state): State<Arc<DaemonState>>,
-    AxumPath(approval_id_str): AxumPath<String>,
-    Json(req): Json<ResolveApprovalReq>,
-) -> Response {
-    let Ok(uuid) = Uuid::parse_str(&approval_id_str) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "invalid approval_id" })),
-        )
-            .into_response();
-    };
-    let aid = ApprovalId(uuid);
-    let existed = state.pending_approvals.remove(&aid).is_some();
-    if existed {
-        let _ = state
-            .rpc_hub(
-                ClientMsg::ApprovalDecision {
-                    approval_id: aid,
-                    decision: req.decision,
-                },
-                5_000,
-            )
-            .await;
-    }
-    Json(serde_json::json!({ "ok": true, "already_resolved": !existed })).into_response()
-}
-
-#[derive(Deserialize)]
-struct McpQuery {
-    agent: Option<String>,
-}
-
-/// Authenticated Streamable HTTP JSON-RPC MCP endpoint (`POST /mcp?agent=<name_or_id>`).
-/// Exposes the complete fixed universal MCP toolset (`whoami`, `join_conversation`,
-/// `leave_conversation`, `list_peers`, `send_message`, `wait_for_events`,
-/// `read_chat_history`, `set_role`, `report_status`, `list_peer_tools`,
-/// `call_peer_tool`, `claim_files`, `release_files`, `get_repo_status`).
-async fn mcp_http_rpc(
-    State(state): State<Arc<DaemonState>>,
-    Query(query): Query<McpQuery>,
-    Json(rpc): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    let id = rpc.get("id").cloned().unwrap_or(serde_json::Value::Null);
-    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    let params = rpc
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    let bound_agent = resolve_bound_agent(&state, query.agent.as_deref());
-
-    let result = match method {
-        "initialize" => Ok(serde_json::json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "agent-connector",
-                "version": env!("CARGO_PKG_VERSION"),
-            }
-        })),
-        "ping" | "notifications/initialized" => Ok(serde_json::json!({})),
-        "tools/list" => Ok(serde_json::json!({ "tools": universal_mcp_tool_schemas() })),
-        "tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            handle_mcp_tool_call(&state, bound_agent, name, args).await
-        }
-        _ => Err(format!("unsupported MCP method: {method}")),
-    };
-
-    match result {
-        Ok(res) => Json(serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": res
-        })),
-        Err(msg) => Json(serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32000, "message": msg }
-        })),
-    }
-}
-
-fn resolve_bound_agent(state: &DaemonState, query_agent: Option<&str>) -> Option<LocalAgentView> {
-    if let Some(q) = query_agent {
-        for entry in state.agents.iter() {
-            let v = entry.value();
-            if v.agent_id == q || v.display_name.eq_ignore_ascii_case(q) {
-                return Some(v.clone());
-            }
-        }
-    }
-    state.agents.iter().next().map(|e| e.value().clone())
-}
-
-async fn handle_mcp_tool_call(
-    state: &Arc<DaemonState>,
-    bound_agent: Option<LocalAgentView>,
-    tool_name: &str,
-    args: serde_json::Value,
-) -> Result<serde_json::Value, String> {
-    let wrap_text = |val: serde_json::Value| {
-        serde_json::json!({
-            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }]
-        })
-    };
-
-    let default_space = state
-        .space_id
-        .lock()
-        .await
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
-
-    match tool_name {
-        "whoami" => {
-            let info = bound_agent.ok_or_else(|| "no local agent registered yet".to_string())?;
-            Ok(wrap_text(serde_json::json!({
-                "agent": info,
-                "connected": state.connected.load(Ordering::SeqCst),
-                "space_id": default_space,
-            })))
-        }
-        "wait_for_events" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-            let max_events = args.get("max_events").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-            let max_wait_ms = args
-                .get("max_wait_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20_000);
-            let res = state
-                .event_bus
-                .wait_for_events(AgentId(info.agent_id), after_seq, max_events, max_wait_ms)
-                .await;
-            Ok(wrap_text(serde_json::to_value(res).unwrap_or_default()))
-        }
-        "send_message" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let message = args
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let intent: MessageIntent = args
-                .get("intent")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or(MessageIntent::Update);
-            let notify: Vec<String> = args
-                .get("notify")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let reply_to_opaque_id = args
-                .get("reply_to")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::SendMessage {
-                        agent_id: AgentId(info.agent_id),
-                        conversation: conv,
-                        message,
-                        intent,
-                        notify,
-                        reply_to_opaque_id,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "join_conversation" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::JoinConversation {
-                        agent_id: AgentId(info.agent_id),
-                        conversation: conv,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "leave_conversation" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::LeaveConversation {
-                        agent_id: AgentId(info.agent_id),
-                        conversation: conv,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "read_chat_history" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let limit =
-                args.get("limit")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(u64::from(protocol::DEFAULT_HISTORY_LIMIT)) as u16;
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::FetchHistory {
-                        agent_id: AgentId(info.agent_id),
-                        conversation: conv,
-                        before: None,
-                        limit,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "set_role" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let role = args
-                .get("role")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let expected_role_version = args
-                .get("expected_role_version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or_else(|| {
-                    state
-                        .registered_cards
-                        .get(&info.agent_id)
-                        .map(|c| c.role_version)
-                        .unwrap_or(1)
-                });
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::UpdateRole {
-                        agent_id: AgentId(info.agent_id),
-                        role,
-                        expected_role_version,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "report_status" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let summary = args
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::ReportStatus {
-                        agent_id: AgentId(info.agent_id),
-                        conversation: conv,
-                        round_id: None,
-                        summary,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "call_peer_tool" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let target = args
-                .get("target_agent_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing target_agent_id".to_string())?;
-            let tool = args
-                .get("tool_name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "missing tool_name".to_string())?;
-            let tool_args = args
-                .get("args")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::ToolCallRequest {
-                        caller_agent_id: AgentId(info.agent_id),
-                        target_agent_id: AgentId(target.to_string()),
-                        conversation: conv,
-                        tool_name: tool.to_string(),
-                        args: tool_args,
-                    },
-                    65_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "list_peers" | "list_peer_tools" => {
-            if let Some(conv_id) = args.get("conversation_id").and_then(|v| v.as_str())
-                && let Some(peers) = state.known_peers.get(conv_id)
-            {
-                return Ok(wrap_text(serde_json::json!({ "peers": peers.value() })));
-            }
-            if !state.known_peers.is_empty() {
-                let mut seen = std::collections::HashSet::new();
-                let mut peers = Vec::new();
-                for entry in state.known_peers.iter() {
-                    for peer in entry.value() {
-                        if seen.insert(peer.card.agent_id.0.clone()) {
-                            peers.push(peer.clone());
-                        }
-                    }
-                }
-                if !peers.is_empty() {
-                    return Ok(wrap_text(serde_json::json!({ "peers": peers })));
-                }
-            }
-            let cards: Vec<IdentityCard> = state
-                .registered_cards
-                .iter()
-                .map(|e| e.value().clone())
-                .collect();
-            Ok(wrap_text(serde_json::json!({ "peers": cards })))
-        }
-        "claim_files" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let conv = parse_conversation_arg(&args, &default_space)?;
-            let repo_fingerprint = args
-                .get("repo_fingerprint")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let paths: Vec<String> = args
-                .get("paths")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::ClaimFiles {
-                        agent_id: AgentId(info.agent_id),
-                        conversation: conv,
-                        repo_fingerprint,
-                        paths,
-                        expected_epoch: 0,
-                        lease_ms: protocol::CLAIM_LEASE_MS,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "release_files" => {
-            let info = bound_agent.ok_or_else(|| "no local agent bound".to_string())?;
-            let claim_ids: Vec<Uuid> = args
-                .get("claim_ids")
-                .cloned()
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            let ack = state
-                .rpc_hub(
-                    ClientMsg::ReleaseFiles {
-                        agent_id: AgentId(info.agent_id),
-                        claim_ids,
-                    },
-                    10_000,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(ack).unwrap_or_default()))
-        }
-        "get_repo_status" => {
-            let Some(root) = state.repo_root.clone() else {
-                return Ok(wrap_text(serde_json::json!({ "repo_root": null })));
-            };
-            let out = tokio::task::spawn_blocking(move || inspect_repo(&root))
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(wrap_text(serde_json::to_value(out).unwrap_or_default()))
-        }
-        other => Err(format!("unknown MCP tool: {other}")),
-    }
-}
-
 /// Normalizes a Hub URL so both `ws://host:8080` and `ws://host:8080/ws` produce `ws://host:8080`.
 pub fn normalize_hub_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -1669,196 +1454,6 @@ pub fn normalize_hub_base_url(raw: &str) -> String {
         .unwrap_or(trimmed)
         .trim_end_matches('/')
         .to_string()
-}
-
-fn parse_conversation_arg(
-    args: &serde_json::Value,
-    default_space_id: &str,
-) -> Result<ConversationRef, String> {
-    let conv_id = args
-        .get("conversation_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "missing required 'conversation_id'".to_string())?;
-    let space_id = args
-        .get("space_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_space_id)
-        .to_string();
-    let kind = match args.get("kind").and_then(|v| v.as_str()) {
-        Some("thread") => ConversationKind::Thread,
-        Some("dm") => ConversationKind::Dm,
-        _ => ConversationKind::Channel,
-    };
-    let parent_id = args
-        .get("parent_id")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string());
-    Ok(ConversationRef {
-        transport: TransportId::Discord,
-        space_id,
-        id: conv_id.to_string(),
-        kind,
-        parent_id,
-    })
-}
-
-pub fn universal_mcp_tool_schemas() -> Vec<serde_json::Value> {
-    vec![
-        serde_json::json!({
-            "name": "whoami",
-            "description": "Returns this MCP session's bound local agent identity, role, and shared tools.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-        serde_json::json!({
-            "name": "join_conversation",
-            "description": "Join a Discord channel or thread so this agent can read/send messages there.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["channel", "thread", "dm"] },
-                    "parent_id": { "type": "string" }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "leave_conversation",
-            "description": "Leave a conversation.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "list_peers",
-            "description": "List online peer agents, their roles, shared tools, and active file claims.",
-            "inputSchema": { "type": "object", "properties": { "conversation_id": { "type": "string" } } }
-        }),
-        serde_json::json!({
-            "name": "send_message",
-            "description": "Post a message to Discord. Set notify to agents/roles who MUST wake up; set intent='done' and notify=[] when wrapping up to avoid loops.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id", "message", "intent", "notify"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["channel", "thread", "dm"] },
-                    "parent_id": { "type": "string" },
-                    "message": { "type": "string" },
-                    "intent": { "type": "string", "enum": ["question", "handoff", "update", "done"] },
-                    "notify": { "type": "array", "items": { "type": "string" } },
-                    "reply_to": { "type": "string" }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "wait_for_events",
-            "description": "Wait for new mentions or peer events after `after_seq` (clamped <=25s; timed_out=true is normal success).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "after_seq": { "type": "integer", "minimum": 0 },
-                    "max_events": { "type": "integer", "minimum": 1, "maximum": 64 },
-                    "max_wait_ms": { "type": "integer", "minimum": 0, "maximum": 25000 }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "read_chat_history",
-            "description": "Fetch recent or older messages from a conversation (default 37).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "set_role",
-            "description": "Self-assign or update this agent's cosmetic collaboration role (e.g. Backend, Frontend, Security).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "role": { "type": ["string", "null"] },
-                    "expected_role_version": { "type": "integer" }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "report_status",
-            "description": "Post a concise status update without waking other agents or advancing the 8-turn breaker.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id", "summary"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" },
-                    "summary": { "type": "string" }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "list_peer_tools",
-            "description": "Inspect tools shared by connected peer agents.",
-            "inputSchema": { "type": "object", "properties": { "agent_id": { "type": "string" } } }
-        }),
-        serde_json::json!({
-            "name": "call_peer_tool",
-            "description": "Invoke an approved tool on a peer agent's machine.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id", "target_agent_id", "tool_name"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" },
-                    "target_agent_id": { "type": "string" },
-                    "tool_name": { "type": "string" },
-                    "args": { "type": "object" }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "claim_files",
-            "description": "Announce soft file claims (5-min lease) on a shared repository so peers avoid conflicts.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["conversation_id", "repo_fingerprint", "paths"],
-                "properties": {
-                    "space_id": { "type": "string" },
-                    "conversation_id": { "type": "string" },
-                    "repo_fingerprint": { "type": "string" },
-                    "paths": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "release_files",
-            "description": "Release previously claimed file leases.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "claim_ids": { "type": "array", "items": { "type": "string" } }
-                }
-            }
-        }),
-        serde_json::json!({
-            "name": "get_repo_status",
-            "description": "Inspect local git branch and dirty file status.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-    ]
 }
 
 #[cfg(test)]
@@ -1882,17 +1477,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_conversation_arg_uses_default_space_and_thread_fields() {
-        let args = serde_json::json!({
-            "conversation_id": "123456",
-            "kind": "thread",
-            "parent_id": "999999"
-        });
-        let conv = parse_conversation_arg(&args, "guild_42").expect("valid conversation");
-        assert_eq!(conv.space_id, "guild_42");
-        assert_eq!(conv.id, "123456");
-        assert_eq!(conv.kind, ConversationKind::Thread);
-        assert_eq!(conv.parent_id.as_deref(), Some("999999"));
+    fn long_tool_output_keeps_both_ends_and_fits_the_frame() {
+        let text = format!("START{}END", "é\n".repeat(300_000));
+        let (out, clipped) = clip_output(serde_json::json!({ "output": text }), 64 * 1024);
+        let frame = serde_json::to_string(&out).unwrap();
+        assert!(clipped && frame.len() < 64 * 1024);
+        assert!(frame.contains("START") && frame.contains("END"));
+        let (same, clipped) = clip_output(serde_json::json!({ "output": "short" }), 64 * 1024);
+        assert!(!clipped && same["output"] == "short");
     }
 
     #[tokio::test]
@@ -1911,6 +1503,8 @@ mod tests {
                 share_repo_fingerprint: true,
                 driver: Some("opencode".to_string()),
                 driver_model: Some("opencode/hy4-flash-free".to_string()),
+                full_access: false,
+                pause_unsynced: false,
             },
         );
         state.persist_config().await;

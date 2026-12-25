@@ -39,7 +39,7 @@ pub trait HubService: Send + Sync {
         space_id: &str,
         owner_discord_id: &str,
         agent_name_or_id: &str,
-        conversation_id: &str,
+        conversation: &ConversationRef,
     ) -> Result<(), ProtoError>;
 
     async fn list_peers_in_conversation(

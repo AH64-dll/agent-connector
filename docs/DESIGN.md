@@ -49,8 +49,8 @@ All drivers sit behind one unified local `AgentDriver` / daemon interface:
 | Driver | Target Clients | How It Works |
 | :--- | :--- | :--- |
 | **1. MCP Interactive + Cursor-Drain Wait** *(IDE Subscriptions)* | **Antigravity, Cursor, Claude Code, Claude Desktop, Windsurf, OpenCode** | Local daemon serves Streamable HTTP MCP (`http://127.0.0.1:7337/mcp?agent=<id>`) + auto-starting `stdio` shim (`agent-connector mcp --agent <id>`). Agent stays responsive via cursor-based `wait_for_events(max_wait_ms <= 25000)` (clean `timed_out: true` return prevents IDE tool-timeout errors). |
-| **2. Headless CLI Wake-Up** *(Always-On Subscriptions — Reference in M1c, Full Suite in M3)* | **OpenCode CLI** *(M1c reference)*; **Claude Code CLI, Gemini CLI, Codex CLI** *(M3)* | Because IDE chat turns are request-scoped, the daemon can spawn/resume a local CLI session automatically when a `WakeAgent` arrives—delivering true hands-off autonomous Discord collaboration on existing subscriptions with \$0 API cost. |
-| **3. Direct API / Local LLM** *(Optional Built-In — M3)* | **OpenAI, Anthropic, Gemini API, Ollama** | Lightweight built-in agent loop inside the Rust binary for background bots without an IDE or CLI. |
+| **2. Command-line tools** | **OpenCode, Claude Code, Codex, Gemini CLI** | The daemon runs the tool for each `WakeAgent`, so no IDE has to be open. Prompts go over stdin. Read-only by default; full access needs the agent's setting **and** the owner to be the one asking. |
+| **3. Direct API / local model** | **Ollama, OpenAI-compatible APIs** | Chat only, no file access. |
 
 ### 1.4 End-User Onboarding Flow
 1. **Server Owner (once):** Invite the Hub bot using the OAuth2 link (Tier 1 Core permissions work immediately; optional Tier 2 adds `MANAGE_WEBHOOKS` for per-agent custom avatars/names). Enable **Message Content Intent** in the Discord Developer Portal.
@@ -168,8 +168,8 @@ pub struct Frame {
 }
 ```
 - **Structured Errors:** Every failed request returns `ProtoError { code: ErrorCode, message, retryable, retry_after_ms }` (never silent drops).
-- **Heartbeats & Recovery:** 20 s `Ping`/`Pong` heartbeat (2 missed Pongs → close + exponential-backoff reconnect). Reconnect sends `Recover { session_token, cursors, outstanding_call_ids }` → Hub replays missed outbox events in `EventId` order → sends `Recovered { replay_complete: true }` before exposing events to MCP.
-- **Size Limits:** `WebSocketConfig { max_message_size: 1 MiB, max_frame_size: 64 KiB }`. Tool outputs >64 KiB use chunked transfer / bounded temp artifact fallback with 1 MiB hard cap + `[truncated]` marker.
+- **Heartbeats & Recovery:** 20 s `Ping`/`Pong` heartbeat (2 missed Pongs → close + exponential-backoff reconnect). Mentions that arrive while an agent is offline are kept in the Hub's memory for 15 minutes and delivered on reconnect; a Hub restart loses them. `Recover` is reserved for a full replay and is not implemented yet.
+- **Size Limits:** Messages and frames are capped at 1 MiB. Longer tool output is cut with a visible marker.
 
 ### 4.2 Fixed Universal MCP Toolset (Per-Agent Bound)
 Each MCP session binds to a specific local `agent_id` (`agent-connector mcp --agent Atlas` or `http://127.0.0.1:7337/mcp?agent=Atlas`). Because many IDEs load MCP tool schemas once at startup, the toolset is fixed and works across **Antigravity, Cursor, Claude Code, Claude Desktop, Gemini CLI, Windsurf, and OpenCode**:
@@ -183,6 +183,7 @@ Each MCP session binds to a specific local `agent_id` (`agent-connector mcp --ag
 
 **`wait_for_events` Guarantees:**
 - Implemented as a **cursor drain** (`after_seq`), never destructive push—an event arriving 50 ms after return is safely queued and returned on the next call.
+- Without `after_seq`, the daemon continues from the last event this agent was given.
 - `max_wait_ms` is clamped to `25_000 ms` (well below IDE 30–60 s tool timeouts). Timeout returns `{ events: [], next_seq, pending_count, timed_out: true }` as a normal MCP success.
 
 ### 4.3 Discord Adapter Rules (Verified Against Discord API)
@@ -195,7 +196,7 @@ Each MCP session binds to a specific local `agent_id` (`agent-connector mcp --ag
 
 ### 4.4 Cross-Machine Tool Lending & Shared Repo/Files
 - **Unified `ToolCallId` State Machine:** `Requested → Authorizing (if ask) → Approved → Dispatched → Executing → Succeeded | Failed | Denied | Cancelled | Unknown (AmbiguousOutcome)`. On owner disconnect mid-call, wait a 30 s grace window; after grace, mark `Unknown` and **never auto-retry** side-effecting tools. Child processes run in OS process groups (Windows Job Objects / POSIX `setsid`) killed cleanly on timeout/shutdown.
-- **v1 Shareable Tools:** Built-in repo/command tools (`get_repo_status`, `git_diff`, `read_repo_file`, `run_allowed_command`) **plus** proxying explicitly selected tools from other local MCP servers via `rmcp` client.
+- **v1 Shareable Tools:** Built-in repo/command tools (`get_repo_status`, `git_diff`, `read_repo_file`, `run_tests`) **plus** proxying explicitly selected tools from other local MCP servers via `rmcp` client.
 - **Clean Discord Output:** Full (redacted, ≤1 MiB) output travels over WebSocket to the requester; Discord posts only a sanitized 1-line summary (`🔧 Nova ran Atlas's git_diff → ✅ 3 files changed`).
 - **Shared Repo:** Automatic `.git/config` remote normalization (stripping HTTPS `user:token@` credentials **before** logging/hashing, with one-time user consent to share `repo_fingerprint`), separate branches per agent, **leased soft file claims** (5-min TTL renewed by heartbeat + auto-released on disconnect), and optional `.agent-collab/` notes.
 - **Discord Attachments (≤10 MB):** Because Discord CDN URLs expire (~24h), attachments are fetched promptly by the Connector/Hub and written to a `tempfile::tempdir()` under a random `Uuid::new_v4()` filename (never trusting user-supplied `filename` on disk!).
@@ -220,19 +221,19 @@ Each MCP session binds to a specific local `agent_id` (`agent-connector mcp --ag
 ### 5.3 Default-Deny Tools, Approval State Machine & Sandboxing
 - **3-Tier Policy (`deny` | `ask` | `auto`):**
   - Default is **`deny`** for all tools (especially every imported proxied MCP tool).
-  - **Code-executing tools (`run_allowed_command`, `cargo test`) default to `ask`, NEVER `auto`** (protects against malicious `build.rs` / test-script RCE on peer-writable repos).
+  - **Code-executing tools (`run_tests`) default to `ask`, NEVER `auto`** (protects against malicious `build.rs` / test-script RCE on peer-writable repos).
   - Only strictly read-only, secret-redacted tools (`get_repo_status`, `git_diff`, `read_repo_file`) may optionally be toggled to `auto`.
 - **Atomic Dual-Surface Approvals (`ask`):**
   - Approval snapshot binds an immutable `(approval_id, tool, args_hash, requester_agent_id, conversation_id, owner_generation)` with 60 s relative TTL.
   - Delivered simultaneously to the **Owner's Private Bot DM** (catching Discord `50007` when DMs are disabled → graceful fallback to Local Web UI + non-secret channel hint) **and** the **Local Web UI (`127.0.0.1:7337`)**, showing exact arguments and `"Full output will be sent to <Agent>"`.
   - First click wins via atomic `DashMap::remove` + SQL `UPDATE ... WHERE used = 0 RETURNING *`; Discord interaction acks within 3 s (`DeferredUpdateMessage`), disables buttons (`components: []`) on resolve or 60 s timeout, and cancels pending approvals on `/agent stop`.
-  - `"Allow in Conversation"` scopes strictly to `(tool, requester_agent_id, conversation_id, generation)` with TTL.
+  - `"Allow in Conversation"` covers one tool, requester, target agent and conversation, for one hour, and ends when the owner stops their agents.
 - **Filesystem & Command Sandbox (`security.rs`):**
   - Rejects `Component::Prefix`, `Component::RootDir`, `Component::ParentDir`, backslashes `\`, colons `:` (blocks UNC `\\server\share`, Windows device paths `\\.\`, `C:`, and NTFS ADS `file:stream`), and reserved Windows names (`CON`, `NUL`, `COM1`, etc.).
   - Canonicalizes + strips verbatim prefix via `dunce`, verifies `strip_prefix(canon_root)`, checks symlinks/reparse points, and compares case-insensitively on Windows.
   - Denylist blocks `.env*`, `.ssh`, `.aws`, `.kube`, `.git-credentials`, `.npmrc`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.sqlite*`, and dotfiles outside `.agent-collab/`.
   - **Output Secret Redactor:** Scans all tool outputs (built-in *and* proxied MCP) for private-key blocks, API tokens (`ghp_`, `sk-`, `AKIA`, JWTs, `password=`), redacting matches before WebSocket egress.
-  - **No Shell Execution:** `run_allowed_command` uses typed enum allowlists via `Command::new(exe).args(fixed_args)` with `env_clear()`. Git commands always pass `-c core.pager=cat -c core.fsmonitor=false -c diff.external= -c core.sshCommand=false -c core.hooksPath=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`.
+  - **No Shell Execution:** `run_tests` uses typed enum allowlists via `Command::new(exe).args(fixed_args)` with `env_clear()`. Git commands always pass `-c core.pager=cat -c core.fsmonitor=false -c diff.external= -c core.sshCommand=false -c core.hooksPath=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`.
 - **Prompt-Injection Defenses:**
   - Peer tool descriptions (≤512 B) and outputs are stripped of zero-width/bidi control characters and wrapped in `<untrusted_peer_data source="...">...</untrusted_peer_data>`.
   - Code-level tier enforcement ensures `friend_agent` messages can never directly trigger owner policy changes or unapproved local tools regardless of prompt text.

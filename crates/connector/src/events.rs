@@ -50,9 +50,9 @@ struct AgentQueue {
 }
 
 impl AgentQueue {
-    fn new() -> Self {
+    fn new(first_seq: u64) -> Self {
         Self {
-            next_seq: 1,
+            next_seq: first_seq,
             ring: VecDeque::with_capacity(64),
             waiters: Vec::new(),
         }
@@ -82,13 +82,21 @@ pub struct EventBus {
 
 impl EventBus {
     pub fn spawn() -> Self {
+        Self::spawn_from(1)
+    }
+
+    /// Starts numbering at `first_seq`. The daemon passes the current time, so a cursor an IDE
+    /// remembers from before a restart is always lower than new events and misses none.
+    pub fn spawn_from(first_seq: u64) -> Self {
         let (tx, mut rx) = mpsc::channel::<BusCmd>(512);
         tokio::spawn(async move {
             let mut queues: HashMap<AgentId, AgentQueue> = HashMap::new();
             while let Some(cmd) = rx.recv().await {
                 match cmd {
                     BusCmd::Publish { agent_id, event } => {
-                        let q = queues.entry(agent_id).or_insert_with(AgentQueue::new);
+                        let q = queues
+                            .entry(agent_id)
+                            .or_insert_with(|| AgentQueue::new(first_seq));
                         let seq = q.next_seq;
                         q.next_seq = q.next_seq.saturating_add(1);
                         if q.ring.len() >= MAX_EVENTS_PER_AGENT {
@@ -120,7 +128,10 @@ impl EventBus {
                         max_events,
                         reply,
                     } => {
-                        let q = queues.entry(agent_id).or_insert_with(AgentQueue::new);
+                        let q = queues
+                            .entry(agent_id)
+                            .or_insert_with(|| AgentQueue::new(first_seq));
+                        q.waiters.retain(|(_, _, reply)| !reply.is_closed());
                         let (events, next_seq, pending_count) =
                             q.drain_after(after_seq, max_events);
                         if !events.is_empty() {

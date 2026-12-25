@@ -31,11 +31,14 @@ impl MockHub {
         let cancel_clone = cancel.clone();
 
         tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    cancel_clone.cancelled().await;
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                cancel_clone.cancelled().await;
+            })
+            .await;
         });
 
         Ok(Self {
