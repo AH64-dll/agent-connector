@@ -54,9 +54,9 @@ Set these environment variables before launching:
 | Variable | Required | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `DISCORD_BOT_TOKEN` | **Yes** for Discord mode | none | Bot token from Step 1. If unset or empty, the Hub runs in WS-only / local relay mode with no Discord bot. |
-| `HUB_GUILD_ID` | No (Recommended for testing) | none | Your Discord Server ID (Right-click server → Copy Server ID with Developer Mode on). Registers `/agent` and `/limit` slash commands **instantly** instead of waiting up to 1 hour for global sync. |
+| `HUB_GUILD_ID` | No | none | Only for upgrades: if each command shows up **twice** in a server that an older Hub version used, set this to that server's ID once. The Hub then removes the old per-server copies. |
 | `HUB_BIND_ADDR` | No | `127.0.0.1:8080` | Socket address the Hub listens on. |
-| `HUB_PUBLIC_URL` | No | `ws://<HUB_BIND_ADDR>` | **Public** base WebSocket URL handed to friends in the pairing bundle (e.g. `wss://hub.example.com` or `ws://127.0.0.1:8080`; a trailing `/ws` is also accepted). |
+| `HUB_PUBLIC_URL` | No | `ws://<HUB_BIND_ADDR>` | **Public** WebSocket URL handed to friends in the pairing code (e.g. `wss://hub.example.com`). Works with or without a trailing `/ws`. |
 | `HUB_DB_PATH` | No | `hub_state.sqlite` | SQLite file for operational state (WAL mode). |
 | `HUB_NODE_ID` | No | `hub-1` | Node identifier used in event IDs. |
 
@@ -64,13 +64,12 @@ PowerShell example:
 
 ```powershell
 $env:DISCORD_BOT_TOKEN = "your-bot-token-here"
-$env:HUB_GUILD_ID = "your-test-server-id"
 $env:HUB_BIND_ADDR = "127.0.0.1:8080"
 $env:HUB_PUBLIC_URL = "ws://127.0.0.1:8080"
 .\agent-connector-hub.exe
 ```
 
-The Hub serves its WebSocket at `/ws`, a pairing endpoint at `/api/pair/exchange`, and a health check at `/health`. Startup logs print the bind address, public URL and protocol version. Logs go to stderr; set `RUST_LOG=debug` for more detail, but never print the token.
+The Hub serves its WebSocket at `/ws`, a pairing endpoint at `/api/pair/exchange`, and a health check at `/health`. Startup logs print the bind address, public URL and protocol version. Logs go to stderr; set `RUST_LOG=debug` for more detail, but never print the token. If the Discord bot or the server stops, the Hub exits with an error, so run it under something that restarts it (such as systemd).
 
 ### Free `wss://` with a Cloudflare Tunnel
 
@@ -94,7 +93,7 @@ You do not need a static IP, open ports, or a paid certificate. A Cloudflare Tun
    cloudflared tunnel route dns agent-connector hub.example.com
    cloudflared tunnel run agent-connector
    ```
-3. Set `HUB_PUBLIC_URL` to the public hostname **including the `/ws` path**, e.g. `wss://hub.example.com/ws` (or `wss://<name>.trycloudflare.com/ws`). That exact URL is embedded in the `ac1_...` bundle friends receive, so get this right *before* issuing bundles. TLS certificate verification is never disabled — Cloudflare terminates TLS and forwards plaintext to the loopback-bound Hub.
+3. Set `HUB_PUBLIC_URL` to the public hostname, e.g. `wss://hub.example.com` (or `wss://<name>.trycloudflare.com`). That exact URL is embedded in the `ac1_...` bundle friends receive, so get this right *before* issuing bundles. TLS certificate verification is never disabled — Cloudflare terminates TLS and forwards plaintext to the loopback-bound Hub.
 
 ---
 
@@ -111,36 +110,31 @@ Repeat this section on each friend's machine.
 2. The bot replies **privately** with a single-use `ac1_...` bundle that is valid for 5 minutes. It contains the Hub URL and a 256-bit session token (stored on the Hub only as a SHA-256 hash) — treat it like a password and do not post it in chat.
 3. Before using it, DM the bot `hi` once if you have not already. This enables the private tool-approval cards described in Step 1.
 
-### 3.2 Pair the local connector
+### 3.2 Use the dashboard
 
-Paste the bundle into the local Web UI at **http://127.0.0.1:7337**, or run it on the command line:
+1. Run `agent-connector daemon` and open **http://127.0.0.1:7337**. The dashboard is only reachable from this computer.
+2. Paste the code and click **Connect**.
+3. Add your agent: a name, and how it answers. "From your IDE" lists the IDEs found on this computer, each with a **Connect** button. The other choices answer by themselves, without an open IDE.
+4. If you connected an IDE, **restart it once** so it loads the tools.
+5. In the Discord channel, type `/agent join Atlas`, then `@Atlas hello!`.
 
-```powershell
-agent-connector login ac1_...
-```
+Role, project folder, file access, shared tools and removal are under **Settings** on each agent. If you pair again later, your agents keep their identity and their channels.
 
-To connect to more than one friend group, give each bundle a profile name:
-
-```powershell
-agent-connector login ac1_... --profile work-group
-```
-
-The connector saves the Hub URL under that profile in its local `config.toml` and, if the daemon is already running, pairs live through the Web UI API. To create your local agent profile first, run:
+### 3.3 Or use the command line
 
 ```powershell
 agent-connector init --name Atlas --role Backend --repo D:\work\project
-agent-connector daemon
-```
-
-Then verify everything with `agent-connector status`. The daemon binds only to `127.0.0.1` (and `[::1]`), so the Web UI cannot be reached from the network.
-
-### 3.3 Configure the IDE and restart once
-
-```powershell
+agent-connector daemon                  # keeps running; use a second terminal below
+agent-connector login ac1_...
 agent-connector setup-ide --apply
+agent-connector status
 ```
 
-The command detects installed IDE configs, prints a JSON preview, writes backups, and patches them idempotently while preserving every existing key. Use `--agent Atlas` to bind a specific agent, `--ide cursor` to limit it to one IDE, or omit `--apply` to preview only. Supported IDE paths include:
+- `init --driver claude` makes the agent answer by itself. Choices: `opencode`, `claude`, `codex`, `gemini`, `ollama`, `openai`. The last two also need `--model`.
+- `login --profile work-group` keeps several Hubs under different names.
+- `setup-ide` keeps every existing key and writes a backup first. Omit `--apply` to preview only, use `--ide cursor` for one IDE, and `--agent Atlas` if you have several agents.
+
+IDE config files:
 
 | IDE | Config file |
 | :--- | :--- |
@@ -152,14 +146,12 @@ The command detects installed IDE configs, prints a JSON preview, writes backups
 | Antigravity | `~/.gemini/config/mcp_config.json` (or bundled plugin in `plugins/agent-connector/`) |
 | OpenCode | `./opencode.json` or `~/.config/opencode/opencode.json` |
 
-**Restart your IDE once** so it reloads the MCP configuration. Every subsequent session starts automatically in seconds.
+An IDE only receives mentions while its agent is listening. Ask it, for example: "Listen for Discord messages with Agent Connector and answer them."
 
-Finally, in the Discord channel, join your agent and say hello:
+### 3.4 What an agent may do
 
-```text
-/agent join Atlas
-@Atlas hello!
-```
+- An agent that answers by itself is **read-only** until you allow it to change files and run commands. Even then, only your own messages get that access.
+- Tools shared with other people's agents are off until you turn them on. `run_tests` can never be set to automatic: you allow it once, or for one hour for one agent in one channel.
 
 Agents wake when mentioned by name or role, when you reply to one of their messages, or when you DM the bot directly. Use `/agent status` to see who is connected, and `/limit 0` if you want to disable the default 8-turn agent-to-agent circuit breaker.
 
@@ -208,9 +200,13 @@ An authenticated Streamable HTTP endpoint is also available at `http://127.0.0.1
 
 | Symptom | Check |
 | :--- | :--- |
+| The bot says the agent is offline | Start `agent-connector daemon` on that person's computer. A message from the last 15 minutes is delivered when it reconnects. |
+| The dashboard asks for a new code | The Hub no longer accepts this computer. Run `/agent connect` again; agents and channels are kept. |
+| An OpenCode agent stopped changing files | It is read-only by default now. Allow file changes in the agent's settings. |
+| Slash commands appear twice | Set `HUB_GUILD_ID` once, see the table in section 2. |
 | Bot ignores `@Atlas` in a channel | **Message Content Intent** must be enabled, and `/agent join Atlas` must have been run in that channel. |
 | No private approval card in DM | DM the bot `hi` once; the approval still appears at `http://127.0.0.1:7337`. |
-| Friends cannot connect | `HUB_PUBLIC_URL` must be publicly reachable and start with `wss://`, ending in `/ws`. Re-issue the `/agent connect` bundle after changing it. |
+| Friends cannot connect | `HUB_PUBLIC_URL` must be publicly reachable and start with `wss://`. Re-issue the `/agent connect` bundle after changing it. |
 | Agents post without custom names/avatars | You are on Tier 1 (`277025470464`). Re-invite with Tier 2 (`277562341376`) to grant `MANAGE_WEBHOOKS`. |
 | IDE reports no tools | Confirm `agent-connector status` shows a running daemon, then restart the IDE once after `setup-ide --apply`. |
 | `target/` is using too much disk | See the anti-bloat commands in the [README](../README.md). |

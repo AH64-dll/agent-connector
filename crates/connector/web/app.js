@@ -84,6 +84,8 @@ function listen() {
   source.addEventListener('changed', refresh);
   source.addEventListener('error', () => {
     showBanner('The connector is not running. Start it with: agent-connector daemon');
+    byId('link').className = 'pill';
+    byId('link-text').textContent = 'Not running';
     if (source.readyState === EventSource.CLOSED) setTimeout(listen, 3000);
   });
 }
